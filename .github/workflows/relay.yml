@@ -253,8 +253,10 @@ jobs:
           curl -fsSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           unzip -oq /tmp/xray.zip -d /tmp/xray
           chmod +x /tmp/xray/xray
+          TUIC_PIN=$(openssl x509 -in .zen-xray/relay-cert.pem -noout -fingerprint -sha256 | cut -d= -f2)
+          export TUIC_PIN
           python3 - <<'PY'
-          import json
+          import json, os
           r = json.load(open('relay.json'))
           c = {
             'log': {'loglevel': 'warning'},
@@ -273,7 +275,7 @@ jobs:
                'settings': {'address': '127.0.0.1', 'port': r['udp']['port'], 'uuid': r['udp']['uuid'],
                             'password': r['udp']['password'], 'congestionControl': 'bbr', 'udpRelayMode': 'native'},
                'streamSettings': {'security': 'tls',
-                                  'tlsSettings': {'serverName': r['udp']['sni'], 'alpn': ['h3'], 'allowInsecure': True}}},
+                                  'tlsSettings': {'serverName': r['udp']['sni'], 'alpn': ['h3'], 'pinnedPeerCertSha256': os.environ['TUIC_PIN']}}},
             ],
             'routing': {'rules': [
               {'type': 'field', 'inboundTag': ['in-vless'], 'outboundTag': 'out-vless'},

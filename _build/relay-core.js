@@ -238,6 +238,17 @@ function createRelay(ctx) {
     await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
   }
 
+  function certSha256() {
+    try {
+      const pem = fs.readFileSync(certPath, 'utf8');
+      const m = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
+      if (!m) return '';
+      return crypto.createHash('sha256').update(Buffer.from(m[1].replace(/\s+/g, ''), 'base64')).digest('hex');
+    } catch {
+      return '';
+    }
+  }
+
   function view() {
     const host = publicHost();
     const tcpPub = relayInt(env.RELAY_TCP_PUBLIC_PORT) || tcpPort;
@@ -253,7 +264,7 @@ function createRelay(ctx) {
       enabled,
       host,
       tcp: tcpPort ? { port: tcpPort, publicPort: tcpPub, uuid: c.uuid, publicKey: c.publicKey, shortId: c.shortId, sni, link: vless } : null,
-      udp: udpPort ? { port: udpPort, publicPort: udpPub, uuid: c.uuid, password: c.tuicPassword, sni: tuicSni, link: tuic } : null,
+      udp: udpPort ? { port: udpPort, publicPort: udpPub, uuid: c.uuid, password: c.tuicPassword, sni: tuicSni, certSha256: certSha256(), link: tuic } : null,
       error: state.relay.error || '',
       createdAt: c.createdAt || '',
     };
