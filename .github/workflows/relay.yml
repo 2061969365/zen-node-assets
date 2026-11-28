@@ -272,7 +272,7 @@ jobs:
               {'tag': 'out-tuic', 'protocol': 'tuic',
                'settings': {'address': '127.0.0.1', 'port': r['udp']['port'], 'uuid': r['udp']['uuid'],
                             'password': r['udp']['password'], 'congestionControl': 'bbr', 'udpRelayMode': 'native'},
-               'streamSettings': {'network': 'tuic',
+               'streamSettings': {'security': 'tls',
                                   'tlsSettings': {'serverName': r['udp']['sni'], 'alpn': ['h3'], 'allowInsecure': True}}},
             ],
             'routing': {'rules': [
