@@ -16,6 +16,9 @@ concurrency:
   group: relay-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27
+
 jobs:
   config:
     runs-on: ubuntu-latest
@@ -26,9 +29,10 @@ jobs:
           node-version: 24
       - name: selftest config
         run: |
-          chmod +x sing-box
+          curl -fsSL -o /tmp/sing-box "$ASSETS_BASE_URL/sing-box"
+          chmod +x /tmp/sing-box
           node _build/relay-core.js --relay-selftest /tmp/relay-sb.json
-          ./sing-box check -c /tmp/relay-sb.json
+          /tmp/sing-box check -c /tmp/relay-sb.json
       - name: assert inbounds
         run: |
           python3 - <<'PY'
@@ -66,7 +70,6 @@ jobs:
           NODE_TOKEN: testtoken
           LOG_DIR: .zen-relay
         run: |
-          chmod +x sing-box
           nohup node vpngate-relay/index.js > node.out 2>&1 &
           echo $! > node.pid
       - name: wait for running
@@ -111,8 +114,8 @@ jobs:
           }
           json.dump(c, open('client.json', 'w'), indent=2)
           PY
-          chmod +x sing-box
-          ./sing-box run -c client.json > client.out 2>&1 &
+          chmod +x .zen-relay/assets/sing-box
+          .zen-relay/assets/sing-box run -c client.json > client.out 2>&1 &
           echo $! > client.pid
           sleep 3
           RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
@@ -152,7 +155,6 @@ jobs:
           VPNGATE_PHASE1_CONCURRENCY: '12'
           VPNGATE_KEEP_NODES: '3'
         run: |
-          chmod +x sing-box
           nohup node vpngate-relay/index.js > node.out 2>&1 &
           echo $! > node.pid
       - name: wait for running
@@ -196,8 +198,8 @@ jobs:
           }
           json.dump(c, open('client.json', 'w'), indent=2)
           PY
-          chmod +x sing-box
-          ./sing-box run -c client.json > client.out 2>&1 &
+          chmod +x .zen-relay/assets/sing-box
+          .zen-relay/assets/sing-box run -c client.json > client.out 2>&1 &
           echo $! > client.pid
           sleep 3
           RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)

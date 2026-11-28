@@ -34,7 +34,6 @@ jobs:
           NODE_TOKEN: testtoken
           LOG_DIR: .zen-cf
         run: |
-          chmod +x sing-box
           nohup node vpngate-cf/index.js > node.out 2>&1 &
           echo $! > node.pid
       - name: wait for tunnel url
@@ -64,8 +63,8 @@ jobs:
           }
           json.dump(c, open('client.json', 'w'), indent=2)
           PY
-          chmod +x sing-box
-          ./sing-box run -c client.json > client.out 2>&1 &
+          chmod +x .zen-cf/assets/sing-box
+          .zen-cf/assets/sing-box run -c client.json > client.out 2>&1 &
           echo $! > client.pid
           sleep 3
           RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
@@ -106,7 +105,6 @@ jobs:
           VPNGATE_PHASE1_CONCURRENCY: '12'
           VPNGATE_KEEP_NODES: '3'
         run: |
-          chmod +x sing-box
           nohup node vpngate-cf/index.js > node.out 2>&1 &
           echo $! > node.pid
       - name: wait for tunnel url
@@ -136,8 +134,8 @@ jobs:
           }
           json.dump(c, open('client.json', 'w'), indent=2)
           PY
-          chmod +x sing-box
-          ./sing-box run -c client.json > client.out 2>&1 &
+          chmod +x .zen-cf/assets/sing-box
+          .zen-cf/assets/sing-box run -c client.json > client.out 2>&1 &
           echo $! > client.pid
           sleep 3
           RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
