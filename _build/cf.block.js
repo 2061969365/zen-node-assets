@@ -1,5 +1,14 @@
 'use strict';
 
+// Crash-safety net: an escaped rejection must not take the whole node down
+// (panel restarts cost minutes). Log and keep serving.
+process.on('unhandledRejection', (err) => {
+  log('unhandledRejection (kept alive):', err && err.message ? err.message : String(err));
+});
+process.on('uncaughtException', (err) => {
+  log('uncaughtException (kept alive):', err && err.message ? err.message : String(err));
+});
+
 function cfInt(v) {
   const n = Number(v || 0);
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 0;
@@ -19,6 +28,9 @@ state.cf = { enabled: CF_ENABLED, mode: CF_QUICK ? 'quick' : 'named', url: '', e
 let cfUuid = '';
 let cfChild = null;
 let cfStarting = false;
+let cfInboundReady = false;
+let cfFailStreak = 0;
+let cfLastAttempt = 0;
 
 // Deployment preflight: surface missing tools in /status before anything else.
 (async () => {
@@ -30,7 +42,7 @@ let cfStarting = false;
     })) === 0;
   }
   state.tools = tools;
-})();
+})().catch((e) => log('cf tools probe failed:', e.message));
 
 async function cfLoadUuid() {
   let disk = {};
@@ -39,7 +51,9 @@ async function cfLoadUuid() {
   } catch {}
   cfUuid = String(env.CF_UUID || disk.uuid || crypto.randomUUID());
   await fsp.mkdir(path.dirname(cfCredFile), { recursive: true });
-  await fsp.writeFile(cfCredFile, JSON.stringify({ uuid: cfUuid }, null, 2), { mode: 0o600 });
+  const tmp = `${cfCredFile}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify({ uuid: cfUuid }, null, 2), { mode: 0o600 });
+  await fsp.rename(tmp, cfCredFile);
 }
 
 function cfInject(cfg) {
@@ -65,6 +79,7 @@ function cfCanBind(port) {
 
 async function cfPrepare(cfgPath) {
   if (!CF_ENABLED) return;
+  cfInboundReady = false;
   try {
     await cfLoadUuid();
     if ([PORT, ZEN_PORT, EGRESS_PORT].includes(CF_WS_PORT)) throw new Error(`CF_WS_PORT ${CF_WS_PORT} conflicts with a reserved port`);
@@ -83,6 +98,7 @@ async function cfPrepare(cfgPath) {
       await fsp.writeFile(cfgPath, before);
       throw new Error(`sing-box check failed (${code})`);
     }
+    cfInboundReady = true;
     state.cf.error = '';
   } catch (e) {
     state.cf.error = e.message;
@@ -123,13 +139,14 @@ async function cfWaitUrl(timeoutMs) {
 async function cfStart() {
   if (!CF_ENABLED || cfStarting) return;
   if (cfChild && !cfChild.exited) return;
-  // Leak-free: only expose the tunnel while sing-box (the WS inbound) is alive.
-  if (!state.singbox || state.singbox.exited) {
-    state.cf.error = 'sing-box not running; tunnel not started';
+  // Leak-free: only expose the tunnel while the WS inbound is actually up.
+  if (!cfInboundReady || !state.singbox || state.singbox.exited) {
+    state.cf.error = 'ws inbound not ready; tunnel not started';
     log('cf skipped:', state.cf.error);
     return;
   }
   cfStarting = true;
+  cfLastAttempt = Date.now();
   try {
     if (!cfUuid) await cfLoadUuid();
     if (!CF_QUICK && !CF_HOSTNAME) throw new Error('CF_HOSTNAME is required for a named tunnel');
@@ -152,10 +169,12 @@ async function cfStart() {
       state.cf.url = `https://${CF_HOSTNAME}`;
     }
     state.cf.error = '';
+    cfFailStreak = 0;
     log('cloudflared ready:', state.cf.url);
   } catch (e) {
+    cfFailStreak++;
     state.cf.error = e.message;
-    log('cloudflared failed:', e.message);
+    log(`cloudflared failed (streak=${cfFailStreak}):`, e.message);
     try {
       if (cfChild) await cfChild.stop();
     } catch {}
@@ -279,6 +298,9 @@ if (CF_ENABLED) {
   const _cfTimer = setInterval(() => {
     if (!CF_ENABLED || cfStarting || state.phase !== 'running') return;
     if (!cfChild || cfChild.exited) {
+      // Back off after repeated failures instead of hammering every 15s.
+      const gap = cfFailStreak >= 3 ? 60000 : 15000;
+      if (Date.now() - cfLastAttempt < gap) return;
       cfStart().catch((e) => log('cf restart failed:', e.message));
     }
   }, 15000);

@@ -1,5 +1,14 @@
 'use strict';
 
+// Crash-safety net: an escaped rejection must not take the whole node down
+// (panel restarts cost minutes). Log and keep serving.
+process.on('unhandledRejection', (err) => {
+  log('unhandledRejection (kept alive):', err && err.message ? err.message : String(err));
+});
+process.on('uncaughtException', (err) => {
+  log('uncaughtException (kept alive):', err && err.message ? err.message : String(err));
+});
+
 const relay = createRelay({
   fs, fsp, path, crypto, net,
   dgram: require('dgram'),

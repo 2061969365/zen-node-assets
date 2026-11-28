@@ -15,7 +15,7 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['relay-core.js', 'relay.block.js'],
-    version: '2026.11.28.2',
+    version: '2026.11.28.3',
   },
   {
     template: 'vpngate-cf',
@@ -23,7 +23,7 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['cf.block.js'],
-    version: '2026.11.28.2',
+    version: '2026.11.28.3',
   },
 ];
 

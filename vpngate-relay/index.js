@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.11.28.2';
+const VERSION = '2026.11.28.3';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1851,7 +1851,7 @@ function createRelay(ctx) {
       createdAt: disk.createdAt || new Date().toISOString(),
     };
     await fsp.mkdir(path.dirname(credFile), { recursive: true });
-    await fsp.writeFile(credFile, JSON.stringify(creds, null, 2), { mode: 0o600 });
+    await atomicWrite(credFile, JSON.stringify(creds, null, 2), 0o600);
     return creds;
   }
 
@@ -1894,6 +1894,7 @@ function createRelay(ctx) {
   }
 
   async function probeTools() {
+    if (state.tools) return state.tools;
     const tools = {};
     for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']], ['openssl', ['version']]]) {
       tools[name] = (await runCommand(name, args, {
@@ -1905,6 +1906,12 @@ function createRelay(ctx) {
     return tools;
   }
 
+  async function atomicWrite(p, data, mode) {
+    const tmp = `${p}.tmp`;
+    await fsp.writeFile(tmp, data, mode ? { mode } : undefined);
+    await fsp.rename(tmp, p);
+  }
+
   async function prepare(cfgPath) {
     if (!enabled) return;
     try {
@@ -1914,18 +1921,29 @@ function createRelay(ctx) {
       const cp = certPaths();
       const o = { tcpPort: 0, udpPort: 0, ...c, sni, tuicSni, certPath: cp.cert, keyPath: cp.key };
       const firstStart = !state.singbox || state.singbox.exited;
+      const notes = [];
+      // Per-inbound degrade: one failing inbound must never take the other down.
       if (tcpPort) {
-        if ([PORT, ZEN_PORT, EGRESS_PORT].includes(tcpPort)) throw new Error(`RELAY_TCP_PORT ${tcpPort} conflicts with a reserved port`);
-        if (firstStart && !(await canBindTcp(tcpPort))) throw new Error(`tcp port ${tcpPort} is busy`);
-        o.tcpPort = tcpPort;
+        if ([PORT, ZEN_PORT, EGRESS_PORT].includes(tcpPort)) {
+          notes.push(`RELAY_TCP_PORT ${tcpPort} conflicts with a reserved port`);
+        } else if (firstStart && !(await canBindTcp(tcpPort))) {
+          notes.push(`tcp port ${tcpPort} is busy`);
+        } else {
+          o.tcpPort = tcpPort;
+        }
       }
       if (udpPort) {
-        if ([PORT, ZEN_PORT, EGRESS_PORT].includes(udpPort)) throw new Error(`RELAY_UDP_PORT ${udpPort} conflicts with a reserved port`);
-        if (!(await ensureCert())) throw new Error('openssl unavailable; TUIC disabled');
-        if (firstStart && !(await canBindUdp(udpPort))) throw new Error(`udp port ${udpPort} is busy`);
-        o.udpPort = udpPort;
+        if ([PORT, ZEN_PORT, EGRESS_PORT].includes(udpPort)) {
+          notes.push(`RELAY_UDP_PORT ${udpPort} conflicts with a reserved port`);
+        } else if (!(await ensureCert())) {
+          notes.push('openssl unavailable or cert generation failed; TUIC disabled');
+        } else if (firstStart && !(await canBindUdp(udpPort))) {
+          notes.push(`udp port ${udpPort} is busy`);
+        } else {
+          o.udpPort = udpPort;
+        }
       }
-      if (!o.tcpPort && !o.udpPort) throw new Error('no usable relay port');
+      if (!o.tcpPort && !o.udpPort) throw new Error(notes.join('; ') || 'no usable relay port');
       const before = await fsp.readFile(cfgPath, 'utf8');
       const cfg = JSON.parse(before);
       relayInject(cfg, o);
@@ -1938,8 +1956,8 @@ function createRelay(ctx) {
         await fsp.writeFile(cfgPath, before);
         throw new Error(`sing-box check failed (${code})`);
       }
-      state.relay.error = '';
-      log(`relay ready tcp=${o.tcpPort || 0} udp=${o.udpPort || 0}`);
+      state.relay.error = notes.join('; ');
+      log(`relay ready tcp=${o.tcpPort || 0} udp=${o.udpPort || 0}${state.relay.error ? ` note=${state.relay.error}` : ''}`);
     } catch (e) {
       state.relay.error = e.message;
       log('relay disabled:', e.message);
@@ -2022,7 +2040,9 @@ function createRelay(ctx) {
 
 if (typeof module !== 'undefined') module.exports = { createRelay, relayInject, relayBuildInbounds };
 
-if (typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv.includes('--relay-selftest')) {
+if (typeof process !== 'undefined' && Array.isArray(process.argv)
+    && process.argv.includes('--relay-selftest')
+    && /relay-core\.js$/.test(String(process.argv[1] || ''))) {
   const fs2 = require('fs');
   const path2 = require('path');
   const os = require('os');
@@ -2065,6 +2085,15 @@ if (typeof process !== 'undefined' && Array.isArray(process.argv) && process.arg
 }
 
 'use strict';
+
+// Crash-safety net: an escaped rejection must not take the whole node down
+// (panel restarts cost minutes). Log and keep serving.
+process.on('unhandledRejection', (err) => {
+  log('unhandledRejection (kept alive):', err && err.message ? err.message : String(err));
+});
+process.on('uncaughtException', (err) => {
+  log('uncaughtException (kept alive):', err && err.message ? err.message : String(err));
+});
 
 const relay = createRelay({
   fs, fsp, path, crypto, net,
