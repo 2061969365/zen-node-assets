@@ -253,16 +253,13 @@ jobs:
           curl -fsSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           unzip -oq /tmp/xray.zip -d /tmp/xray
           chmod +x /tmp/xray/xray
-          TUIC_PIN=$(openssl x509 -in .zen-xray/relay-cert.pem -noout -fingerprint -sha256 | cut -d= -f2)
-          export TUIC_PIN
           python3 - <<'PY'
-          import json, os
+          import json
           r = json.load(open('relay.json'))
           c = {
             'log': {'loglevel': 'warning'},
             'inbounds': [
               {'tag': 'in-vless', 'listen': '127.0.0.1', 'port': 10811, 'protocol': 'socks', 'settings': {'udp': True}},
-              {'tag': 'in-tuic', 'listen': '127.0.0.1', 'port': 10812, 'protocol': 'socks', 'settings': {'udp': True}},
             ],
             'outbounds': [
               {'tag': 'out-vless', 'protocol': 'vless',
@@ -271,15 +268,9 @@ jobs:
                'streamSettings': {'network': 'tcp', 'security': 'reality',
                                   'realitySettings': {'serverName': r['tcp']['sni'], 'fingerprint': 'chrome',
                                                       'publicKey': r['tcp']['publicKey'], 'shortId': r['tcp']['shortId'], 'spiderX': '/'}}},
-              {'tag': 'out-tuic', 'protocol': 'tuic',
-               'settings': {'address': '127.0.0.1', 'port': r['udp']['port'], 'uuid': r['udp']['uuid'],
-                            'password': r['udp']['password'], 'congestionControl': 'bbr', 'udpRelayMode': 'native'},
-               'streamSettings': {'security': 'tls',
-                                  'tlsSettings': {'serverName': r['udp']['sni'], 'alpn': ['h3'], 'pinnedPeerCertSha256': os.environ['TUIC_PIN']}}},
             ],
             'routing': {'rules': [
               {'type': 'field', 'inboundTag': ['in-vless'], 'outboundTag': 'out-vless'},
-              {'type': 'field', 'inboundTag': ['in-tuic'], 'outboundTag': 'out-tuic'},
             ]},
           }
           json.dump(c, open('xray.json', 'w'), indent=2)
@@ -288,10 +279,8 @@ jobs:
           sleep 3
           RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
           VLESS_IP=$(curl -s -m 20 -x socks5h://127.0.0.1:10811 https://api.ipify.org || true)
-          TUIC_IP=$(curl -s -m 20 -x socks5h://127.0.0.1:10812 https://api.ipify.org || true)
-          echo "xray runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
+          echo "xray runner=$RUNNER_IP vless=$VLESS_IP"
           test "$VLESS_IP" = "$RUNNER_IP"
-          test "$TUIC_IP" = "$RUNNER_IP"
       - name: dump logs on failure
         if: failure()
         run: |

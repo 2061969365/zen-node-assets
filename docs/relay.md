@@ -41,12 +41,12 @@ v2rayN --TUIC/UDP 或 VLESS+Reality/TCP--> 节点公网端口
 
 把 `/relay` 返回的 `tcp.link` 和 `udp.link` 直接导入即可。
 
-TUIC 用自签证书，客户端有两种做法：
+TUIC 用自签证书：
 
-- **sing-box 内核**：`insecure: true`（链接里的 `allow_insecure=1` 就是它）。
-- **Xray 26+**：`allowInsecure` 已被移除（[Xray TLS 文档](https://xtls.github.io/en/config/transports/tls.html)），改用 `/relay` 返回的 `udp.certSha256` 填 `pinnedPeerCertSha256`（十六进制，可带冒号），或换成真证书（`RELAY_TUIC_CERT` / `RELAY_TUIC_KEY`）。
+- **sing-box 内核**：`insecure: true`（链接里的 `allow_insecure=1` 就是它），CI 已实测。
+- **Xray 内核不支持 TUIC**，用 TUIC 必须把 v2rayN 内核切成 sing-box；Reality 和 WS 用 Xray 内核没问题。`/relay` 里的 `udp.certSha256` 是证书 SHA-256 指纹，供支持证书 pinning 的客户端使用。
 
-VLESS Reality 不受影响：`pbk` / `sid` / `sni` 是标准参数，sing-box 和 Xray 都直接支持。
+VLESS Reality 不受影响：`pbk` / `sid` / `sni` 是标准参数，sing-box 和 Xray 都直接支持（CI 用 Xray 26.11.9 实测通过）。
 
 ## 限制
 
