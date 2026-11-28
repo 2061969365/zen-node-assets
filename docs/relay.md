@@ -54,6 +54,8 @@ VLESS Reality 不受影响：`pbk` / `sid` / `sni` 是标准参数，sing-box �
 - Reality 握手目标必须从节点能直连；握手不走 VPN 隧道。
 - 中继只暴露 VPNGate 出口，不提供直连出口。
 - 入站拒绝私网/回环目标（`ip_is_private`），避免借中继打节点本机。
+- **泄漏防护**：如果 VPNGate 出口启动失败（CSV 拉不到、节点全挂），中继入站不会起来，宁可断也不用宿主机真实 IP 转发；`/relay` 的 `error` 和 `/status` 的 `relay.egressFallback` 会写明原因。网关 `/v1` 自身的直连回落（`ALLOW_DIRECT_FALLBACK`）不受影响。
+- **部署预检**：启动时探测 `python3` / `curl` / `openssl` 是否存在，结果在 `/status` 的 `relay.tools`，缺什么一眼可见。
 
 ## CI
 

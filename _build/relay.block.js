@@ -8,11 +8,30 @@ const relay = createRelay({
   startSingbox: (...a) => startSingbox(...a),
 });
 
+// Deployment preflight: report python3/curl/openssl to /status even before the
+// relay ports are enabled, so a host missing a tool is visible up front.
+relay.probeTools().catch(() => {});
+
 if (relay.enabled) {
   const _relayStartSingbox = startSingbox;
   startSingbox = async function () {
     await relay.prepare(path.join(LOG_DIR, 'sb.json'));
     return _relayStartSingbox();
+  };
+
+  // Leak-free degrade: if the VPNGate egress fails to bootstrap, do NOT bring
+  // the relay inbounds up on the host's real IP. Annotate and rethrow so core
+  // can do its normal direct-fallback for the gateway only.
+  const _relayBootstrapEgress = bootstrapEgress;
+  bootstrapEgress = async function () {
+    try {
+      return await _relayBootstrapEgress();
+    } catch (e) {
+      state.relay.error = `vpngate bootstrap failed: ${e.message}`;
+      state.relay.egressFallback = true;
+      log('relay stays down:', state.relay.error);
+      throw e;
+    }
   };
 
   const _relayHandleControl = handleControl;
@@ -37,6 +56,13 @@ if (relay.enabled) {
     return s;
   };
 
+  const _relayManifest = manifest;
+  manifest = function () {
+    const m = _relayManifest();
+    if (!m.capabilities.includes('relay')) m.capabilities.push('relay');
+    return m;
+  };
+
   if (String(env.RELAY_TEST_EGRESS || '') === 'direct') {
     bootstrapEgress = async function () {
       await relay.writeDirectConfig(path.join(LOG_DIR, 'sb.json'));
@@ -45,4 +71,11 @@ if (relay.enabled) {
       if (!(await verifyEgress(60000))) throw new Error('egress check failed');
     };
   }
+} else {
+  const _relayStatusOff = status;
+  status = async function () {
+    const s = await _relayStatusOff();
+    s.relay = relay.summary();
+    return s;
+  };
 }

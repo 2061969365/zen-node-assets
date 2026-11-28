@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.11.28.1';
+const VERSION = '2026.11.28.2';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1714,6 +1714,18 @@ let cfUuid = '';
 let cfChild = null;
 let cfStarting = false;
 
+// Deployment preflight: surface missing tools in /status before anything else.
+(async () => {
+  const tools = {};
+  for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']]]) {
+    tools[name] = (await runCommand(name, args, {
+      logFile: path.join(LOG_DIR, 'cf-tools.log'),
+      timeoutMs: 8000,
+    })) === 0;
+  }
+  state.tools = tools;
+})();
+
 async function cfLoadUuid() {
   let disk = {};
   try {
@@ -1737,10 +1749,22 @@ function cfInject(cfg) {
   return cfg;
 }
 
+function cfCanBind(port) {
+  return new Promise((resolve) => {
+    const s = require('net').createServer();
+    s.once('error', () => resolve(false));
+    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)));
+  });
+}
+
 async function cfPrepare(cfgPath) {
   if (!CF_ENABLED) return;
   try {
     await cfLoadUuid();
+    if ([PORT, ZEN_PORT, EGRESS_PORT].includes(CF_WS_PORT)) throw new Error(`CF_WS_PORT ${CF_WS_PORT} conflicts with a reserved port`);
+    // On rotate our own sing-box still holds the port; only test on first start.
+    const firstStart = !state.singbox || state.singbox.exited;
+    if (firstStart && !(await cfCanBind(CF_WS_PORT))) throw new Error(`loopback port ${CF_WS_PORT} is busy`);
     const before = await fsp.readFile(cfgPath, 'utf8');
     const cfg = JSON.parse(before);
     cfInject(cfg);
@@ -1793,6 +1817,12 @@ async function cfWaitUrl(timeoutMs) {
 async function cfStart() {
   if (!CF_ENABLED || cfStarting) return;
   if (cfChild && !cfChild.exited) return;
+  // Leak-free: only expose the tunnel while sing-box (the WS inbound) is alive.
+  if (!state.singbox || state.singbox.exited) {
+    state.cf.error = 'sing-box not running; tunnel not started';
+    log('cf skipped:', state.cf.error);
+    return;
+  }
   cfStarting = true;
   try {
     if (!cfUuid) await cfLoadUuid();
@@ -1884,6 +1914,20 @@ if (CF_ENABLED) {
     return _cfStartSingbox();
   };
 
+  // Leak-free degrade: if VPNGate egress bootstrap fails, keep the tunnel down
+  // instead of relaying over the host's real IP. Gateway's own direct fallback
+  // (ALLOW_DIRECT_FALLBACK) still applies to /v1 traffic only.
+  const _cfBootstrapEgress = bootstrapEgress;
+  bootstrapEgress = async function () {
+    try {
+      return await _cfBootstrapEgress();
+    } catch (e) {
+      state.cf.error = `vpngate bootstrap failed: ${e.message}`;
+      log('cf tunnel stays down:', state.cf.error);
+      throw e;
+    }
+  };
+
   const _cfStartAll = startAll;
   startAll = async function () {
     const r = await _cfStartAll();
@@ -1917,6 +1961,13 @@ if (CF_ENABLED) {
     const s = await _cfStatus();
     s.cf = { enabled: CF_ENABLED, mode: CF_QUICK ? 'quick' : 'named', url: state.cf.url, error: state.cf.error };
     return s;
+  };
+
+  const _cfManifest = manifest;
+  manifest = function () {
+    const m = _cfManifest();
+    if (!m.capabilities.includes('cf')) m.capabilities.push('cf');
+    return m;
   };
 
   const _cfTimer = setInterval(() => {

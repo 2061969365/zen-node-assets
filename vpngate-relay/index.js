@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.11.28.1';
+const VERSION = '2026.11.28.2';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1783,7 +1783,7 @@ function createRelay(ctx) {
 
   let creds = null;
 
-  state.relay = { enabled, tcpPort, udpPort, error: '' };
+  state.relay = { enabled, tcpPort, udpPort, error: '', egressFallback: false };
 
   function publicHost() {
     const explicit = String(env.RELAY_HOST || '').trim();
@@ -1795,9 +1795,18 @@ function createRelay(ctx) {
     }
   }
 
+  function x25519PubFromSeed(b64url) {
+    // Node refuses a private-only OKP JWK (key.x required), so go through PKCS8.
+    const prefix = Buffer.from('302e020100300506032b656e04220420', 'hex');
+    const pkcs8 = Buffer.concat([prefix, Buffer.from(b64url, 'base64url')]);
+    const priv = crypto.createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
+    return crypto.createPublicKey(priv).export({ format: 'jwk' }).x;
+  }
+
   async function genKeypair() {
     const logFile = path.join(LOG_DIR, 'relay-keygen.log');
     try {
+      try { fs.unlinkSync(logFile); } catch {}
       const code = await runCommand(SINGBOX_PATH, ['generate', 'reality-keypair'], { logFile, timeoutMs: 15000 });
       if (code === 0) {
         const txt = await fsp.readFile(logFile, 'utf8');
@@ -1826,10 +1835,7 @@ function createRelay(ctx) {
       publicKey = kp.publicKey;
     } else if (!publicKey) {
       try {
-        publicKey = crypto.createPublicKey({
-          key: { kty: 'OKP', crv: 'X25519', d: privateKey },
-          format: 'jwk',
-        }).export({ format: 'jwk' }).x;
+        publicKey = x25519PubFromSeed(privateKey);
       } catch {
         const kp = await genKeypair();
         privateKey = kp.privateKey;
@@ -1849,14 +1855,23 @@ function createRelay(ctx) {
     return creds;
   }
 
+  function certPaths() {
+    const ec = String(env.RELAY_TUIC_CERT || '').trim();
+    const ek = String(env.RELAY_TUIC_KEY || '').trim();
+    if (ec && ek && fs.existsSync(ec) && fs.existsSync(ek)) return { cert: ec, key: ek };
+    return { cert: certPath, key: keyPath };
+  }
+
   async function ensureCert() {
-    if (fs.existsSync(certPath) && fs.existsSync(keyPath)) return true;
+    const p = certPaths();
+    if (p.cert !== certPath) return true;
+    if (fs.existsSync(p.cert) && fs.existsSync(p.key)) return true;
     const code = await runCommand('openssl', [
       'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-      '-nodes', '-keyout', keyPath, '-out', certPath, '-days', '3650',
+      '-nodes', '-keyout', p.key, '-out', p.cert, '-days', '3650',
       '-subj', `/CN=${tuicSni}`, '-addext', `subjectAltName=DNS:${tuicSni}`,
     ], { logFile: path.join(LOG_DIR, 'relay-cert.log'), timeoutMs: 20000 });
-    return code === 0 && fs.existsSync(certPath) && fs.existsSync(keyPath);
+    return code === 0 && fs.existsSync(p.cert) && fs.existsSync(p.key);
   }
 
   function canBindTcp(port) {
@@ -1878,12 +1893,26 @@ function createRelay(ctx) {
     });
   }
 
+  async function probeTools() {
+    const tools = {};
+    for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']], ['openssl', ['version']]]) {
+      tools[name] = (await runCommand(name, args, {
+        logFile: path.join(LOG_DIR, 'relay-tools.log'),
+        timeoutMs: 8000,
+      })) === 0;
+    }
+    state.tools = tools;
+    return tools;
+  }
+
   async function prepare(cfgPath) {
     if (!enabled) return;
     try {
       await fsp.mkdir(LOG_DIR, { recursive: true });
+      await probeTools();
       const c = await loadCreds();
-      const o = { tcpPort: 0, udpPort: 0, ...c, sni, tuicSni, certPath, keyPath };
+      const cp = certPaths();
+      const o = { tcpPort: 0, udpPort: 0, ...c, sni, tuicSni, certPath: cp.cert, keyPath: cp.key };
       const firstStart = !state.singbox || state.singbox.exited;
       if (tcpPort) {
         if ([PORT, ZEN_PORT, EGRESS_PORT].includes(tcpPort)) throw new Error(`RELAY_TCP_PORT ${tcpPort} conflicts with a reserved port`);
@@ -1934,7 +1963,7 @@ function createRelay(ctx) {
 
   function certSha256() {
     try {
-      const pem = fs.readFileSync(certPath, 'utf8');
+      const pem = fs.readFileSync(certPaths().cert, 'utf8');
       const m = pem.match(/-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/);
       if (!m) return '';
       return crypto.createHash('sha256').update(Buffer.from(m[1].replace(/\s+/g, ''), 'base64')).digest('hex');
@@ -1985,8 +2014,9 @@ function createRelay(ctx) {
     prepare,
     api,
     view,
+    probeTools,
     writeDirectConfig,
-    summary: () => ({ enabled, tcpPort, udpPort, error: state.relay.error || '' }),
+    summary: () => ({ enabled, tcpPort, udpPort, error: state.relay.error || '', egressFallback: state.relay.egressFallback || false, tools: state.tools || null }),
   };
 }
 
@@ -2044,11 +2074,30 @@ const relay = createRelay({
   startSingbox: (...a) => startSingbox(...a),
 });
 
+// Deployment preflight: report python3/curl/openssl to /status even before the
+// relay ports are enabled, so a host missing a tool is visible up front.
+relay.probeTools().catch(() => {});
+
 if (relay.enabled) {
   const _relayStartSingbox = startSingbox;
   startSingbox = async function () {
     await relay.prepare(path.join(LOG_DIR, 'sb.json'));
     return _relayStartSingbox();
+  };
+
+  // Leak-free degrade: if the VPNGate egress fails to bootstrap, do NOT bring
+  // the relay inbounds up on the host's real IP. Annotate and rethrow so core
+  // can do its normal direct-fallback for the gateway only.
+  const _relayBootstrapEgress = bootstrapEgress;
+  bootstrapEgress = async function () {
+    try {
+      return await _relayBootstrapEgress();
+    } catch (e) {
+      state.relay.error = `vpngate bootstrap failed: ${e.message}`;
+      state.relay.egressFallback = true;
+      log('relay stays down:', state.relay.error);
+      throw e;
+    }
   };
 
   const _relayHandleControl = handleControl;
@@ -2073,6 +2122,13 @@ if (relay.enabled) {
     return s;
   };
 
+  const _relayManifest = manifest;
+  manifest = function () {
+    const m = _relayManifest();
+    if (!m.capabilities.includes('relay')) m.capabilities.push('relay');
+    return m;
+  };
+
   if (String(env.RELAY_TEST_EGRESS || '') === 'direct') {
     bootstrapEgress = async function () {
       await relay.writeDirectConfig(path.join(LOG_DIR, 'sb.json'));
@@ -2081,5 +2137,12 @@ if (relay.enabled) {
       if (!(await verifyEgress(60000))) throw new Error('egress check failed');
     };
   }
+} else {
+  const _relayStatusOff = status;
+  status = async function () {
+    const s = await _relayStatusOff();
+    s.relay = relay.summary();
+    return s;
+  };
 }
 
