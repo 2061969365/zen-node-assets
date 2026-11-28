@@ -1,0 +1,250 @@
+'use strict';
+
+function cfInt(v) {
+  const n = Number(v || 0);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : 0;
+}
+
+const CF_ENABLED = String(env.CF_ENABLE || '').toLowerCase() === '1'
+  || String(env.CF_QUICK || '').toLowerCase() === '1'
+  || !!env.CF_TUNNEL_TOKEN;
+const CF_QUICK = !env.CF_TUNNEL_TOKEN && String(env.CF_QUICK || '0').toLowerCase() === '1';
+const CF_WS_PORT = cfInt(env.CF_WS_PORT) || 18090;
+const CF_WS_PATH = String(env.CF_WS_PATH || '/ws');
+const CF_HOSTNAME = String(env.CF_HOSTNAME || '').trim();
+const cfCredFile = path.join(LOG_DIR, 'cf.json');
+
+state.cf = { enabled: CF_ENABLED, mode: CF_QUICK ? 'quick' : 'named', url: '', error: '' };
+
+let cfUuid = '';
+let cfChild = null;
+let cfStarting = false;
+
+async function cfLoadUuid() {
+  let disk = {};
+  try {
+    disk = JSON.parse(await fsp.readFile(cfCredFile, 'utf8'));
+  } catch {}
+  cfUuid = String(env.CF_UUID || disk.uuid || crypto.randomUUID());
+  await fsp.mkdir(path.dirname(cfCredFile), { recursive: true });
+  await fsp.writeFile(cfCredFile, JSON.stringify({ uuid: cfUuid }, null, 2), { mode: 0o600 });
+}
+
+function cfInject(cfg) {
+  cfg.inbounds = (cfg.inbounds || []).filter((i) => i.tag !== 'cf-ws');
+  cfg.inbounds.push({
+    type: 'vless',
+    tag: 'cf-ws',
+    listen: '127.0.0.1',
+    listen_port: CF_WS_PORT,
+    users: [{ uuid: cfUuid }],
+    transport: { type: 'ws', path: CF_WS_PATH },
+  });
+  return cfg;
+}
+
+async function cfPrepare(cfgPath) {
+  if (!CF_ENABLED) return;
+  try {
+    await cfLoadUuid();
+    const before = await fsp.readFile(cfgPath, 'utf8');
+    const cfg = JSON.parse(before);
+    cfInject(cfg);
+    await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
+    const code = await runCommand(SINGBOX_PATH, ['check', '-c', cfgPath], {
+      logFile: path.join(LOG_DIR, 'cf-check.log'),
+      timeoutMs: 20000,
+    });
+    if (code !== 0) {
+      await fsp.writeFile(cfgPath, before);
+      throw new Error(`sing-box check failed (${code})`);
+    }
+    state.cf.error = '';
+  } catch (e) {
+    state.cf.error = e.message;
+    log('cf inbound disabled:', e.message);
+    try {
+      const cfg = JSON.parse(await fsp.readFile(cfgPath, 'utf8'));
+      cfg.inbounds = (cfg.inbounds || []).filter((i) => i.tag !== 'cf-ws');
+      await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
+    } catch {}
+  }
+}
+
+function cfLogPath() {
+  return path.join(LOG_DIR, 'cloudflared.log');
+}
+
+async function cfUrlFromLog() {
+  try {
+    const txt = await fsp.readFile(cfLogPath(), 'utf8');
+    const m = txt.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+    return m ? m[0] : '';
+  } catch {
+    return '';
+  }
+}
+
+async function cfWaitUrl(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const u = await cfUrlFromLog();
+    if (u) return u;
+    if (cfChild && cfChild.exited) return '';
+    await sleep(1000);
+  }
+  return '';
+}
+
+async function cfStart() {
+  if (!CF_ENABLED || cfStarting) return;
+  if (cfChild && !cfChild.exited) return;
+  cfStarting = true;
+  try {
+    if (!cfUuid) await cfLoadUuid();
+    if (!CF_QUICK && !CF_HOSTNAME) throw new Error('CF_HOSTNAME is required for a named tunnel');
+    const bin = await ensureAsset('cloudflared', `${ASSETS_BASE_URL}/cloudflared`, true);
+    const args = CF_QUICK
+      ? ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${CF_WS_PORT}`]
+      : ['tunnel', '--no-autoupdate', 'run', '--token', String(env.CF_TUNNEL_TOKEN || '')];
+    try { fs.unlinkSync(cfLogPath()); } catch {}
+    cfChild = new Child('cloudflared', bin, args, {
+      logFile: cfLogPath(),
+      cwd: LOG_DIR,
+      env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
+    });
+    cfChild.start();
+    if (CF_QUICK) {
+      const url = await cfWaitUrl(120000);
+      if (!url) throw new Error('cloudflared quick tunnel url not found');
+      state.cf.url = url;
+    } else {
+      state.cf.url = `https://${CF_HOSTNAME}`;
+    }
+    state.cf.error = '';
+    log('cloudflared ready:', state.cf.url);
+  } catch (e) {
+    state.cf.error = e.message;
+    log('cloudflared failed:', e.message);
+    try {
+      if (cfChild) await cfChild.stop();
+    } catch {}
+    cfChild = null;
+  } finally {
+    cfStarting = false;
+  }
+}
+
+async function cfStop() {
+  const child = cfChild;
+  cfChild = null;
+  if (child) {
+    try { await child.stop(); } catch {}
+  }
+}
+
+function cfLink() {
+  if (!state.cf.url || !cfUuid) return '';
+  let host = '';
+  try {
+    host = new URL(state.cf.url).hostname;
+  } catch {
+    return '';
+  }
+  return `vless://${cfUuid}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=${encodeURIComponent(CF_WS_PATH)}&host=${host}#${encodeURIComponent('vpngate-cf')}`;
+}
+
+async function cfApi(req, res, p) {
+  if (req.method === 'GET' && p === '/cf') {
+    if (!cfUuid) {
+      try { await cfLoadUuid(); } catch {}
+    }
+    return json(res, 200, {
+      enabled: CF_ENABLED,
+      mode: CF_QUICK ? 'quick' : 'named',
+      url: state.cf.url,
+      uuid: cfUuid,
+      link: cfLink(),
+      error: state.cf.error,
+    });
+  }
+  if (req.method === 'POST' && p === '/cf/restart') {
+    await cfStop();
+    await cfStart();
+    return json(res, 200, {
+      enabled: CF_ENABLED,
+      mode: CF_QUICK ? 'quick' : 'named',
+      url: state.cf.url,
+      uuid: cfUuid,
+      link: cfLink(),
+      error: state.cf.error,
+    });
+  }
+  return json(res, 404, { error: 'not found' });
+}
+
+if (CF_ENABLED) {
+  const _cfStartSingbox = startSingbox;
+  startSingbox = async function () {
+    await cfPrepare(path.join(LOG_DIR, 'sb.json'));
+    return _cfStartSingbox();
+  };
+
+  const _cfStartAll = startAll;
+  startAll = async function () {
+    const r = await _cfStartAll();
+    await cfStart();
+    return r;
+  };
+
+  const _cfStopAll = stopAll;
+  stopAll = async function () {
+    await cfStop();
+    return _cfStopAll();
+  };
+
+  const _cfHandleControl = handleControl;
+  handleControl = async function (req, res, u) {
+    const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+    if (p === '/cf' || p.startsWith('/cf/')) {
+      if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+      if (state.updating && req.method === 'POST') return json(res, 409, { error: 'update in progress' });
+      try {
+        return await cfApi(req, res, p);
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    return _cfHandleControl(req, res, u);
+  };
+
+  const _cfStatus = status;
+  status = async function () {
+    const s = await _cfStatus();
+    s.cf = { enabled: CF_ENABLED, mode: CF_QUICK ? 'quick' : 'named', url: state.cf.url, error: state.cf.error };
+    return s;
+  };
+
+  const _cfTimer = setInterval(() => {
+    if (!CF_ENABLED || cfStarting || state.phase !== 'running') return;
+    if (!cfChild || cfChild.exited) {
+      cfStart().catch((e) => log('cf restart failed:', e.message));
+    }
+  }, 15000);
+  if (_cfTimer.unref) _cfTimer.unref();
+
+  if (String(env.RELAY_TEST_EGRESS || '') === 'direct') {
+    bootstrapEgress = async function () {
+      const cfgPath = path.join(LOG_DIR, 'sb.json');
+      await fsp.writeFile(cfgPath, JSON.stringify({
+        log: { level: 'info' },
+        outbounds: [{ type: 'direct', tag: 'direct' }],
+        inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
+        route: { final: 'direct' },
+      }, null, 2));
+      await startSingbox();
+      if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen');
+      if (!(await verifyEgress(60000))) throw new Error('egress check failed');
+    };
+  }
+}

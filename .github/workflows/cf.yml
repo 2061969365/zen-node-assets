@@ -1,0 +1,157 @@
+name: cf
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'vpngate-cf/**'
+      - '_build/cf.block.js'
+      - '_build/build.js'
+      - '_build/core.js'
+      - 'sha256sums.txt'
+      - '.github/workflows/cf.yml'
+
+concurrency:
+  group: cf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-quick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (quick tunnel, direct egress)
+        env:
+          CF_QUICK: '1'
+          RELAY_TEST_EGRESS: direct
+          CF_WS_PORT: '18090'
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-cf
+        run: |
+          chmod +x sing-box
+          nohup node vpngate-cf/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for tunnel url
+        run: |
+          for i in $(seq 1 120); do
+            curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/cf > cf.json || true
+            if grep -q 'trycloudflare.com' cf.json; then break; fi
+            sleep 2
+          done
+          cat cf.json
+          grep -q 'trycloudflare.com' cf.json
+      - name: client test
+        run: |
+          python3 - <<'PY'
+          import json
+          r = json.load(open('cf.json'))
+          host = r['url'].split('://', 1)[1].split('/')[0]
+          c = {
+            'log': {'level': 'warn'},
+            'inbounds': [{'type': 'mixed', 'tag': 'in', 'listen': '127.0.0.1', 'listen_port': 10803}],
+            'outbounds': [{
+              'type': 'vless', 'tag': 'out', 'server': host, 'server_port': 443, 'uuid': r['uuid'],
+              'tls': {'enabled': True, 'server_name': host},
+              'transport': {'type': 'ws', 'path': '/ws'},
+            }],
+            'route': {'final': 'out'},
+          }
+          json.dump(c, open('client.json', 'w'), indent=2)
+          PY
+          chmod +x sing-box
+          ./sing-box run -c client.json > client.out 2>&1 &
+          echo $! > client.pid
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          for i in $(seq 1 12); do
+            CF_IP=$(curl -s -m 20 -x http://127.0.0.1:10803 https://api.ipify.org || true)
+            [ -n "$CF_IP" ] && break
+            sleep 5
+          done
+          echo "runner=$RUNNER_IP cf=$CF_IP"
+          test "$CF_IP" = "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -120 node.out || true
+          tail -80 .zen-cf/cloudflared.log || true
+          tail -40 .zen-cf/sing-box.log || true
+          tail -40 client.out || true
+
+  e2e-vpngate:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (quick tunnel, VPNGate egress)
+        env:
+          CF_QUICK: '1'
+          CF_WS_PORT: '18090'
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-cf
+          VPNGATE_MAX_CANDIDATES: '12'
+          VPNGATE_CONCURRENCY: '6'
+          VPNGATE_PHASE1_CONCURRENCY: '12'
+          VPNGATE_KEEP_NODES: '3'
+        run: |
+          chmod +x sing-box
+          nohup node vpngate-cf/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for tunnel url
+        run: |
+          for i in $(seq 1 240); do
+            curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/cf > cf.json || true
+            if grep -q 'trycloudflare.com' cf.json; then break; fi
+            sleep 2
+          done
+          cat cf.json
+          grep -q 'trycloudflare.com' cf.json
+      - name: client test
+        run: |
+          python3 - <<'PY'
+          import json
+          r = json.load(open('cf.json'))
+          host = r['url'].split('://', 1)[1].split('/')[0]
+          c = {
+            'log': {'level': 'warn'},
+            'inbounds': [{'type': 'mixed', 'tag': 'in', 'listen': '127.0.0.1', 'listen_port': 10803}],
+            'outbounds': [{
+              'type': 'vless', 'tag': 'out', 'server': host, 'server_port': 443, 'uuid': r['uuid'],
+              'tls': {'enabled': True, 'server_name': host},
+              'transport': {'type': 'ws', 'path': '/ws'},
+            }],
+            'route': {'final': 'out'},
+          }
+          json.dump(c, open('client.json', 'w'), indent=2)
+          PY
+          chmod +x sing-box
+          ./sing-box run -c client.json > client.out 2>&1 &
+          echo $! > client.pid
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          for i in $(seq 1 12); do
+            CF_IP=$(curl -s -m 30 -x http://127.0.0.1:10803 https://api.ipify.org || true)
+            [ -n "$CF_IP" ] && break
+            sleep 5
+          done
+          echo "runner=$RUNNER_IP cf=$CF_IP"
+          test -n "$CF_IP" -a "$CF_IP" != "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -120 node.out || true
+          tail -80 .zen-cf/cloudflared.log || true
+          tail -40 .zen-cf/sing-box.log || true
+          tail -40 client.out || true

@@ -1,0 +1,214 @@
+name: relay
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'vpngate-relay/**'
+      - '_build/relay-core.js'
+      - '_build/relay.block.js'
+      - '_build/build.js'
+      - '_build/core.js'
+      - 'sha256sums.txt'
+      - '.github/workflows/relay.yml'
+
+concurrency:
+  group: relay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: selftest config
+        run: |
+          chmod +x sing-box
+          node _build/relay-core.js --relay-selftest /tmp/relay-sb.json
+          ./sing-box check -c /tmp/relay-sb.json
+      - name: assert inbounds
+        run: |
+          python3 - <<'PY'
+          import json
+          d = json.load(open('/tmp/relay-sb.json'))
+          tags = {i['tag'] for i in d['inbounds']}
+          assert 'relay-vless' in tags, tags
+          assert 'relay-tuic' in tags, tags
+          rule = d['route']['rules'][0]
+          assert rule['action'] == 'reject' and rule['ip_is_private'] is True, rule
+          vless = [i for i in d['inbounds'] if i['tag'] == 'relay-vless'][0]
+          tuic = [i for i in d['inbounds'] if i['tag'] == 'relay-tuic'][0]
+          assert vless['tls']['reality']['enabled'] is True
+          assert tuic['tls']['alpn'] == ['h3']
+          print('ok', sorted(tags))
+          PY
+
+  e2e-direct:
+    runs-on: ubuntu-latest
+    needs: config
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (direct egress)
+        env:
+          RELAY_TEST_EGRESS: direct
+          RELAY_TCP_PORT: '23456'
+          RELAY_UDP_PORT: '23457'
+          RELAY_HOST: 127.0.0.1
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-relay
+        run: |
+          chmod +x sing-box
+          nohup node vpngate-relay/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for running
+        run: |
+          for i in $(seq 1 120); do
+            s=$(curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/status || true)
+            echo "$s" | grep -q '"state":"running"' && break
+            sleep 2
+          done
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/status
+          echo "$s" | grep -q '"state":"running"'
+      - name: fetch relay
+        run: |
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/relay | tee relay.json
+          python3 -c "import json;d=json.load(open('relay.json'));assert d['tcp'] and d['udp'],d"
+      - name: client test
+        run: |
+          python3 - <<'PY'
+          import json
+          r = json.load(open('relay.json'))
+          c = {
+            'log': {'level': 'warn'},
+            'inbounds': [
+              {'type': 'mixed', 'tag': 'in-vless', 'listen': '127.0.0.1', 'listen_port': 10801},
+              {'type': 'mixed', 'tag': 'in-tuic', 'listen': '127.0.0.1', 'listen_port': 10802},
+            ],
+            'outbounds': [
+              {'type': 'vless', 'tag': 'out-vless', 'server': '127.0.0.1', 'server_port': r['tcp']['port'],
+               'uuid': r['tcp']['uuid'],
+               'tls': {'enabled': True, 'server_name': r['tcp']['sni'],
+                       'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                       'reality': {'enabled': True, 'public_key': r['tcp']['publicKey'], 'short_id': r['tcp']['shortId']}}},
+              {'type': 'tuic', 'tag': 'out-tuic', 'server': '127.0.0.1', 'server_port': r['udp']['port'],
+               'uuid': r['udp']['uuid'], 'password': r['udp']['password'], 'congestion_control': 'bbr',
+               'tls': {'enabled': True, 'server_name': r['udp']['sni'], 'alpn': ['h3'], 'insecure': True}},
+              {'type': 'direct', 'tag': 'direct'},
+            ],
+            'route': {'rules': [
+              {'inbound': ['in-vless'], 'outbound': 'out-vless'},
+              {'inbound': ['in-tuic'], 'outbound': 'out-tuic'},
+            ], 'final': 'direct'},
+          }
+          json.dump(c, open('client.json', 'w'), indent=2)
+          PY
+          chmod +x sing-box
+          ./sing-box run -c client.json > client.out 2>&1 &
+          echo $! > client.pid
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          VLESS_IP=$(curl -s -m 20 -x http://127.0.0.1:10801 https://api.ipify.org || true)
+          TUIC_IP=$(curl -s -m 20 -x http://127.0.0.1:10802 https://api.ipify.org || true)
+          echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
+          test "$VLESS_IP" = "$RUNNER_IP"
+          test "$TUIC_IP" = "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -80 node.out || true
+          tail -40 .zen-relay/sing-box.log || true
+          tail -40 client.out || true
+
+  e2e-vpngate:
+    runs-on: ubuntu-latest
+    needs: config
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (VPNGate egress)
+        env:
+          RELAY_TCP_PORT: '23456'
+          RELAY_UDP_PORT: '23457'
+          RELAY_HOST: 127.0.0.1
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-relay
+          VPNGATE_MAX_CANDIDATES: '12'
+          VPNGATE_CONCURRENCY: '6'
+          VPNGATE_PHASE1_CONCURRENCY: '12'
+          VPNGATE_KEEP_NODES: '3'
+        run: |
+          chmod +x sing-box
+          nohup node vpngate-relay/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for running
+        run: |
+          for i in $(seq 1 240); do
+            s=$(curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/status || true)
+            echo "$s" | grep -q '"state":"running"' && break
+            sleep 2
+          done
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/status
+          echo "$s" | grep -q '"state":"running"'
+      - name: fetch relay
+        run: |
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/relay | tee relay.json
+      - name: client test
+        run: |
+          python3 - <<'PY'
+          import json
+          r = json.load(open('relay.json'))
+          c = {
+            'log': {'level': 'warn'},
+            'inbounds': [
+              {'type': 'mixed', 'tag': 'in-vless', 'listen': '127.0.0.1', 'listen_port': 10801},
+              {'type': 'mixed', 'tag': 'in-tuic', 'listen': '127.0.0.1', 'listen_port': 10802},
+            ],
+            'outbounds': [
+              {'type': 'vless', 'tag': 'out-vless', 'server': '127.0.0.1', 'server_port': r['tcp']['port'],
+               'uuid': r['tcp']['uuid'],
+               'tls': {'enabled': True, 'server_name': r['tcp']['sni'],
+                       'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                       'reality': {'enabled': True, 'public_key': r['tcp']['publicKey'], 'short_id': r['tcp']['shortId']}}},
+              {'type': 'tuic', 'tag': 'out-tuic', 'server': '127.0.0.1', 'server_port': r['udp']['port'],
+               'uuid': r['udp']['uuid'], 'password': r['udp']['password'], 'congestion_control': 'bbr',
+               'tls': {'enabled': True, 'server_name': r['udp']['sni'], 'alpn': ['h3'], 'insecure': True}},
+              {'type': 'direct', 'tag': 'direct'},
+            ],
+            'route': {'rules': [
+              {'inbound': ['in-vless'], 'outbound': 'out-vless'},
+              {'inbound': ['in-tuic'], 'outbound': 'out-tuic'},
+            ], 'final': 'direct'},
+          }
+          json.dump(c, open('client.json', 'w'), indent=2)
+          PY
+          chmod +x sing-box
+          ./sing-box run -c client.json > client.out 2>&1 &
+          echo $! > client.pid
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          VLESS_IP=$(curl -s -m 30 -x http://127.0.0.1:10801 https://api.ipify.org || true)
+          TUIC_IP=$(curl -s -m 30 -x http://127.0.0.1:10802 https://api.ipify.org || true)
+          echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
+          test -n "$VLESS_IP" -a "$VLESS_IP" != "$RUNNER_IP"
+          test -n "$TUIC_IP" -a "$TUIC_IP" != "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -120 node.out || true
+          tail -60 .zen-relay/sing-box.log || true
+          tail -40 client.out || true

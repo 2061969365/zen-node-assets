@@ -7,18 +7,38 @@ const core = fs.readFileSync(path.join(__dirname, 'core.js'), 'utf8');
 const update = fs.readFileSync(path.join(__dirname, 'update.block.js'), 'utf8');
 
 const targets = [
-  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js' },
-  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js' },
+  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', version: '2026.11.27.16' },
+  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', version: '2026.11.27.16' },
+  {
+    template: 'vpngate-relay',
+    nodeId: 'vpngate-relay-1',
+    fallback: 'true',
+    block: 'vpngate.block.js',
+    extras: ['relay-core.js', 'relay.block.js'],
+    version: '2026.11.28.1',
+  },
+  {
+    template: 'vpngate-cf',
+    nodeId: 'vpngate-cf-1',
+    fallback: 'true',
+    block: 'vpngate.block.js',
+    extras: ['cf.block.js'],
+    version: '2026.11.28.1',
+  },
 ];
 
 for (const t of targets) {
   const block = fs.readFileSync(path.join(__dirname, t.block), 'utf8');
+  const extras = (t.extras || [])
+    .map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8'))
+    .join('\n');
   const out = core
     .replace(/__TEMPLATE__/g, t.template)
     .replace(/__NODE_ID__/g, t.nodeId)
     .replace(/__ALLOW_FALLBACK__/g, t.fallback)
+    .replace(/__VERSION__/g, t.version)
     .replace('// __UPDATE_BLOCK__', () => update)
-    .replace('// __TEMPLATE_BLOCK__', () => block);
+    .replace('// __TEMPLATE_BLOCK__', () => block + (extras ? '\n' + extras : ''));
   const dir = path.join(__dirname, '..', t.template);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'index.js');
