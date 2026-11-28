@@ -1,0 +1,57 @@
+# vpngate-relay
+
+`vpngate` 出口 + 两个公网入站：**VLESS + Reality**（TCP）和 **TUIC**（UDP）。客户端用 v2rayN 连节点，流量走当前 VPNGate 节点出去。自动 rotate 后中继跟着换出口，凭据不变。
+
+## 架构
+
+```
+v2rayN --TUIC/UDP 或 VLESS+Reality/TCP--> 节点公网端口
+   sing-box: relay-tuic / relay-vless
+   route.final = VPNGate 出口
+```
+
+入站只负责收；出口完全沿用 `vpngate` 的 `openvpn-client` 和 `route.final`，所以节点换出口时中继不用改配置。
+
+## 端口
+
+面板必须给容器**额外映射 1 个 TCP + 1 个 UDP**（UDP 要真转发，否则 TUIC 无法工作）。
+
+| Env | 默认 | 说明 |
+|---|---|---|
+| `RELAY_TCP_PORT` | `0` | VLESS Reality 容器内监听端口；0=关闭 |
+| `RELAY_UDP_PORT` | `0` | TUIC 容器内监听端口；0=关闭 |
+| `RELAY_TCP_PUBLIC_PORT` | = 监听端口 | 面板内外端口不一致时填公网端口 |
+| `RELAY_UDP_PUBLIC_PORT` | = 监听端口 | 同上 |
+| `RELAY_HOST` | `PUBLIC_URL` 的 host | 分享链接里的地址 |
+| `RELAY_SNI` | `www.microsoft.com` | Reality 握手目标（必须可从节点直连 443） |
+| `RELAY_TUIC_SNI` | = `RELAY_SNI` | TUIC 自签证书的 CN/SNI |
+| `RELAY_UUID` | 自动 | 覆盖 UUID |
+| `RELAY_TUIC_PASSWORD` | 自动 | 覆盖 TUIC 密码 |
+| `RELAY_REALITY_PRIVATE_KEY` | 自动 | 覆盖 Reality 私钥 |
+| `RELAY_SHORT_ID` | 自动 | 覆盖 shortId |
+| `RELAY_TUIC_CERT` / `RELAY_TUIC_KEY` | 自签 | 自定义证书路径 |
+
+## 凭据
+
+首次启动生成 `.zen/relay.json`（0600），包含 UUID、TUIC 密码、Reality 私钥/公钥、shortId。Reality 密钥优先用 `sing-box generate reality-keypair`，失败回退 Node `x25519`；TUIC 证书用 `openssl` 自签（缺 openssl 时自动关闭 TUIC）。
+
+`GET /_zen/node/v1/relay`（Bearer）返回连接参数和两条 `vless://` / `tuic://` 链接；`POST /_zen/node/v1/relay/rotate` 重新生成凭据并重启 sing-box。`/status` 里有 `relay:{enabled,tcpPort,udpPort,error}`。
+
+## v2rayN
+
+把 `/relay` 返回的 `tcp.link` 和 `udp.link` 直接导入即可。TUIC 是自签证书，客户端需要允许 insecure（链接里已带 `allow_insecure=1`）。
+
+## 限制
+
+- 没有 UDP 映射时 TUIC 会被自动关闭，只保留 Reality。
+- Reality 握手目标必须从节点能直连；握手不走 VPN 隧道。
+- 中继只暴露 VPNGate 出口，不提供直连出口。
+- 入站拒绝私网/回环目标（`ip_is_private`），避免借中继打节点本机。
+
+## CI
+
+`.github/workflows/relay.yml`：
+
+1. `config`：`node _build/relay-core.js --relay-selftest` → `sing-box check`，断言两个入站和私网规则。
+2. `e2e-direct`：`RELAY_TEST_EGRESS=direct`，客户端 sing-box 分别用 Reality 和 TUIC 连回环，断言出口 IP = runner IP。
+3. `e2e-vpngate`：真实 VPNGate 出口，断言出口 IP ≠ runner IP。
