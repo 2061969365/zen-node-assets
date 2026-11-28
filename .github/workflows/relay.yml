@@ -214,3 +214,85 @@ jobs:
           tail -120 node.out || true
           tail -60 .zen-relay/sing-box.log || true
           tail -40 client.out || true
+
+  e2e-xray:
+    runs-on: ubuntu-latest
+    needs: config
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (direct egress)
+        env:
+          RELAY_TEST_EGRESS: direct
+          RELAY_TCP_PORT: '23456'
+          RELAY_UDP_PORT: '23457'
+          RELAY_HOST: 127.0.0.1
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-xray
+        run: |
+          nohup node vpngate-relay/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for running
+        run: |
+          for i in $(seq 1 120); do
+            s=$(curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/status || true)
+            echo "$s" | grep -q '"state":"running"' && break
+            sleep 2
+          done
+          echo "$s" | grep -q '"state":"running"'
+      - name: fetch relay
+        run: |
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/relay | tee relay.json
+      - name: xray client test
+        run: |
+          curl -fsSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -oq /tmp/xray.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+          python3 - <<'PY'
+          import json
+          r = json.load(open('relay.json'))
+          c = {
+            'log': {'loglevel': 'warning'},
+            'inbounds': [
+              {'tag': 'in-vless', 'listen': '127.0.0.1', 'port': 10811, 'protocol': 'socks', 'settings': {'udp': True}},
+              {'tag': 'in-tuic', 'listen': '127.0.0.1', 'port': 10812, 'protocol': 'socks', 'settings': {'udp': True}},
+            ],
+            'outbounds': [
+              {'tag': 'out-vless', 'protocol': 'vless',
+               'settings': {'vnext': [{'address': '127.0.0.1', 'port': r['tcp']['port'],
+                                       'users': [{'id': r['tcp']['uuid'], 'encryption': 'none'}]}]},
+               'streamSettings': {'network': 'tcp', 'security': 'reality',
+                                  'realitySettings': {'serverName': r['tcp']['sni'], 'fingerprint': 'chrome',
+                                                      'publicKey': r['tcp']['publicKey'], 'shortId': r['tcp']['shortId'], 'spiderX': '/'}}},
+              {'tag': 'out-tuic', 'protocol': 'tuic',
+               'settings': {'address': '127.0.0.1', 'port': r['udp']['port'], 'uuid': r['udp']['uuid'],
+                            'password': r['udp']['password'], 'congestionControl': 'bbr', 'udpRelayMode': 'native'},
+               'streamSettings': {'network': 'tuic',
+                                  'tlsSettings': {'serverName': r['udp']['sni'], 'alpn': ['h3'], 'allowInsecure': True}}},
+            ],
+            'routing': {'rules': [
+              {'type': 'field', 'inboundTag': ['in-vless'], 'outboundTag': 'out-vless'},
+              {'type': 'field', 'inboundTag': ['in-tuic'], 'outboundTag': 'out-tuic'},
+            ]},
+          }
+          json.dump(c, open('xray.json', 'w'), indent=2)
+          PY
+          /tmp/xray/xray run -c xray.json > xray.out 2>&1 &
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          VLESS_IP=$(curl -s -m 20 -x socks5h://127.0.0.1:10811 https://api.ipify.org || true)
+          TUIC_IP=$(curl -s -m 20 -x socks5h://127.0.0.1:10812 https://api.ipify.org || true)
+          echo "xray runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
+          test "$VLESS_IP" = "$RUNNER_IP"
+          test "$TUIC_IP" = "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -80 node.out || true
+          tail -60 .zen-xray/sing-box.log || true
+          tail -60 xray.out || true

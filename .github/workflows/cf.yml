@@ -153,3 +153,72 @@ jobs:
           tail -80 .zen-cf/cloudflared.log || true
           tail -40 .zen-cf/sing-box.log || true
           tail -40 client.out || true
+
+  e2e-xray:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: start node (quick tunnel, direct egress)
+        env:
+          CF_QUICK: '1'
+          RELAY_TEST_EGRESS: direct
+          CF_WS_PORT: '18090'
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-xraycf
+        run: |
+          nohup node vpngate-cf/index.js > node.out 2>&1 &
+          echo $! > node.pid
+      - name: wait for tunnel url
+        run: |
+          for i in $(seq 1 120); do
+            curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/cf > cf.json || true
+            if grep -q 'trycloudflare.com' cf.json; then break; fi
+            sleep 2
+          done
+          cat cf.json
+          grep -q 'trycloudflare.com' cf.json
+      - name: xray client test
+        run: |
+          curl -fsSL -o /tmp/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -oq /tmp/xray.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+          python3 - <<'PY'
+          import json
+          r = json.load(open('cf.json'))
+          host = r['url'].split('://', 1)[1].split('/')[0]
+          c = {
+            'log': {'loglevel': 'warning'},
+            'inbounds': [{'tag': 'in', 'listen': '127.0.0.1', 'port': 10813, 'protocol': 'socks', 'settings': {'udp': True}}],
+            'outbounds': [{
+              'tag': 'out', 'protocol': 'vless',
+              'settings': {'vnext': [{'address': host, 'port': 443, 'users': [{'id': r['uuid'], 'encryption': 'none'}]}]},
+              'streamSettings': {'network': 'ws', 'security': 'tls',
+                                 'tlsSettings': {'serverName': host},
+                                 'wsSettings': {'path': '/ws', 'headers': {'Host': host}}},
+            }],
+            'routing': {'rules': [{'type': 'field', 'inboundTag': ['in'], 'outboundTag': 'out'}]},
+          }
+          json.dump(c, open('xray.json', 'w'), indent=2)
+          PY
+          /tmp/xray/xray run -c xray.json > xray.out 2>&1 &
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          for i in $(seq 1 12); do
+            CF_IP=$(curl -s -m 20 -x socks5h://127.0.0.1:10813 https://api.ipify.org || true)
+            [ -n "$CF_IP" ] && break
+            sleep 5
+          done
+          echo "xray runner=$RUNNER_IP cf=$CF_IP"
+          test "$CF_IP" = "$RUNNER_IP"
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -80 node.out || true
+          tail -60 .zen-xraycf/cloudflared.log || true
+          tail -40 xray.out || true
