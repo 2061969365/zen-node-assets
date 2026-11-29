@@ -164,7 +164,10 @@ jobs:
       - name: relay links are written to a file
         run: |
           set -euo pipefail
-          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:$PORT/_zen/node/v1/relay > relay.json
+          # PORT is set per-step in this workflow, so hardcode the port the
+          # server was started on instead of relying on an inherited variable.
+          curl -s -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/relay > relay.json
           cat relay.json
           test -f .zen-relay/relay-links.txt
           echo "=== relay-links.txt ==="
