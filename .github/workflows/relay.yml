@@ -161,25 +161,54 @@ jobs:
           echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
           test "$VLESS_IP" = "$RUNNER_IP"
           test "$TUIC_IP" = "$RUNNER_IP"
-      - name: relay links are written to a file
+      - name: links are published to a dedicated directory
         run: |
           set -euo pipefail
-          # PORT is set per-step in this workflow, so hardcode the port the
-          # server was started on instead of relying on an inherited variable.
           curl -s -H 'Authorization: Bearer testtoken' \
             http://127.0.0.1:18080/_zen/node/v1/relay > relay.json
           cat relay.json
-          test -f .zen-relay/relay-links.txt
-          echo "=== relay-links.txt ==="
-          cat .zen-relay/relay-links.txt
-          grep -q '\[vless-reality\] vless://' .zen-relay/relay-links.txt
-          grep -q 'security=reality' .zen-relay/relay-links.txt
+
+          LINKS=.zen-relay/links
+          test -d "$LINKS"
+          echo "=== tree ==="; find "$LINKS" -type f | sort
+
+          # relay.txt must carry both links plus the TUIC cert pin
+          test -f "$LINKS/relay.txt"
+          echo "=== relay.txt ==="; cat "$LINKS/relay.txt"
+          grep -q '^\[vless-reality\] vless://' "$LINKS/relay.txt"
+          grep -q 'security=reality' "$LINKS/relay.txt"
+          grep -q '^\[tuic\] tuic://' "$LINKS/relay.txt"
+          grep -q '^\[tuic-cert-sha256\] [0-9a-f]\{64\}' "$LINKS/relay.txt"
+
+          # all.txt aggregates every provider
+          test -f "$LINKS/all.txt"
+          echo "=== all.txt ==="; cat "$LINKS/all.txt"
+          grep -q 'vless://' "$LINKS/all.txt"
+          grep -q 'tuic://' "$LINKS/all.txt"
+
+          # the API must report the same directory and links
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open('relay.json'))
+          assert r['linksDir'].endswith('.zen-relay/links'), r['linksDir']
+          assert r['linksFile'].endswith('links/relay.txt'), r['linksFile']
+          assert r['tcp']['link'].startswith('vless://'), r.get('tcp')
+          assert r['udp']['link'].startswith('tuic://'), r.get('udp')
+          print('api ok dir=', r['linksDir'])
+          PY
+
+          # /links returns the same content without touching the filesystem
+          curl -s -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/links > links.json
           python3 - <<'PY'
           import json
-          r = json.load(open('relay.json'))
-          assert r['linksFile'].endswith('relay-links.txt'), r['linksFile']
-          assert r['tcp'] and r['tcp']['link'].startswith('vless://'), r.get('tcp')
-          print('api link matches file:', r['tcp']['link'][:60])
+          d = json.load(open('links.json'))
+          assert 'relay' in d['providers'], list(d['providers'])
+          lines = d['providers']['relay']['lines']
+          assert any(l.startswith('[vless-reality] vless://') for l in lines), lines
+          assert any(l.startswith('[tuic] tuic://') for l in lines), lines
+          assert d['dir'].endswith('links'), d['dir']
+          print('/links ok providers=', list(d['providers']))
           PY
 
       - name: dump logs on failure

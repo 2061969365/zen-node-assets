@@ -105,21 +105,38 @@ jobs:
           echo "unauthenticated status code=$code"
           test "$code" = "401"
 
-      - name: tunnel url is written to a file
+      - name: links are published to a dedicated directory
         run: |
           set -euo pipefail
-          test -f .zen-tunnel/tunnel-url.txt
-          echo "=== tunnel-url.txt ==="
-          cat .zen-tunnel/tunnel-url.txt
-          grep -q '^url=https://.*trycloudflare.com' .zen-tunnel/tunnel-url.txt
-          grep -q '^healthz=https://.*/healthz' .zen-tunnel/tunnel-url.txt
-          grep -q '^target=http://127.0.0.1:18080' .zen-tunnel/tunnel-url.txt
-          # the url in the file must equal what the API reports
-          FILE_URL=$(sed -n 's/^url=//p' .zen-tunnel/tunnel-url.txt)
+          LINKS=.zen-tunnel/links
+          test -d "$LINKS"
+          find "$LINKS" -type f | sort
+
+          test -f "$LINKS/tunnel.txt"
+          echo "=== tunnel.txt ==="; cat "$LINKS/tunnel.txt"
+          grep -q '^url=https://.*trycloudflare.com' "$LINKS/tunnel.txt"
+          grep -q '^healthz=https://.*/healthz' "$LINKS/tunnel.txt"
+          grep -q '^target=http://127.0.0.1:18080' "$LINKS/tunnel.txt"
+          grep -q '^mode=quick' "$LINKS/tunnel.txt"
+
+          FILE_URL=$(sed -n 's/^url=//p' "$LINKS/tunnel.txt")
           API_URL=$(cat tunnel_url.txt)
           echo "file=$FILE_URL api=$API_URL"
           test "$FILE_URL" = "$API_URL"
-          grep -q "public url $FILE_URL" node.out
+
+          test -f "$LINKS/all.txt"
+          grep -q "url=$FILE_URL" "$LINKS/all.txt"
+
+          curl -s -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/links > links.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('links.json'))
+          assert 'tunnel' in d['providers'], list(d['providers'])
+          assert any(l.startswith('url=https://') for l in d['providers']['tunnel']['lines']), d
+          assert d['dir'].endswith('links'), d['dir']
+          print('/links ok providers=', list(d['providers']))
+          PY
 
       - name: node log shows tunnel lifecycle
         run: |

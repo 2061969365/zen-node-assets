@@ -240,30 +240,20 @@ function cfLink() {
   return `vless://${cfUuid}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=${encodeURIComponent(CF_WS_PATH)}&host=${host}#${encodeURIComponent('vpngate-cf')}`;
 }
 
-// The vless link used to live only in the /cf response. Write it where it can
-// actually be found, and log it once so a fresh deploy shows it immediately.
-const CF_LINK_FILE = path.join(LOG_DIR, 'cf-link.txt');
-
+// The vless link used to live only in the /cf response. Publish it through the
+// shared link store so it lands in <LINKS_DIR>/cf.txt and in all.txt.
 async function cfWriteLinkFile() {
   try {
+    const link = cfLink();
     const lines = [
-      `# generated ${new Date().toISOString()}`,
-      `# template ${TEMPLATE} version ${VERSION}`,
-      `# mode ${CF_QUICK ? 'quick' : 'named'}`,
       `url=${state.cf.url || ''}`,
       `uuid=${cfUuid || ''}`,
       `ws_path=${CF_WS_PATH}`,
       `healthz=${state.cf.url || ''}/healthz`,
-      '',
+      link ? `[vless-ws] ${link}` : '[vless-ws] not ready',
     ];
-    const link = cfLink();
-    lines.push(link ? `[vless-ws] ${link}` : '[vless-ws] not ready');
     if (state.cf.error) lines.push(`[note] ${state.cf.error}`);
-    lines.push('');
-    const body = lines.join('\n');
-    await fsp.writeFile(CF_LINK_FILE, body, { mode: 0o600 });
-    if (link) log(`[vless-ws] ${link}`);
-    log(`cf link written to ${CF_LINK_FILE}`);
+    await linksPut('cf', lines, 'cloudflared vless-ws link');
   } catch (e) {
     log('cf link persist failed:', e.message);
   }
@@ -280,7 +270,8 @@ async function cfApi(req, res, p) {
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
-      linkFile: CF_LINK_FILE,
+      linkFile: linksFileFor('cf'),
+      linksDir: LINKS_DIR,
       error: state.cf.error,
     });
   }
@@ -294,7 +285,8 @@ async function cfApi(req, res, p) {
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
-      linkFile: CF_LINK_FILE,
+      linkFile: linksFileFor('cf'),
+      linksDir: LINKS_DIR,
       error: state.cf.error,
     });
   }

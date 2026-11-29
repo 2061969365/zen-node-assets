@@ -46,16 +46,24 @@ jobs:
           done
           cat cf.json
           grep -q 'trycloudflare.com' cf.json
-      - name: cf link is written to a file
+      - name: links are published to a dedicated directory
         run: |
           set -euo pipefail
-          test -f .zen-cf/cf-link.txt
-          echo "=== cf-link.txt ==="
-          cat .zen-cf/cf-link.txt
-          grep -q '^url=https://.*trycloudflare.com' .zen-cf/cf-link.txt
-          grep -q '^\[vless-ws\] vless://' .zen-cf/cf-link.txt
-          grep -q 'type=ws' .zen-cf/cf-link.txt
-          python3 -c "import json;r=json.load(open('cf.json'));assert r['linkFile'].endswith('cf-link.txt'),r"
+          LINKS=.zen-cf/links
+          test -d "$LINKS"
+          find "$LINKS" -type f | sort
+
+          test -f "$LINKS/cf.txt"
+          echo "=== cf.txt ==="; cat "$LINKS/cf.txt"
+          grep -q '^url=https://.*trycloudflare.com' "$LINKS/cf.txt"
+          grep -q '^\[vless-ws\] vless://' "$LINKS/cf.txt"
+          grep -q 'type=ws' "$LINKS/cf.txt"
+
+          test -f "$LINKS/all.txt"
+          grep -q 'vless://' "$LINKS/all.txt"
+          grep -q '^\[vless-ws\]' "$LINKS/all.txt"
+
+          python3 -c "import json;r=json.load(open('cf.json'));assert r['linkFile'].endswith('links/cf.txt'),r;assert r['linksDir'].endswith('links'),r"
 
       - name: client test
         run: |

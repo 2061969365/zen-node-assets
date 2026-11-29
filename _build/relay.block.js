@@ -15,7 +15,7 @@ const relay = createRelay({
   env, LOG_DIR, log, runCommand, state,
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
-  TEMPLATE, VERSION,
+  TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the
@@ -59,6 +59,15 @@ if (relay.enabled) {
     }
     return _relayHandleControl(req, res, u);
   };
+
+  // Publish links at boot, not only once startAll reaches startSingbox: on a
+  // host whose egress fails, startAll aborts before sing-box ever runs and the
+  // operator would find no relay.txt at all.
+  setTimeout(() => {
+    relay.publishLinks()
+      .then(() => log('relay links pre-published'))
+      .catch((e) => log('relay pre-publish skipped:', e.message));
+  }, 800).unref?.();
 
   const _relayStatus = status;
   status = async function () {

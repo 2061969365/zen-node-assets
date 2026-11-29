@@ -1793,6 +1793,168 @@ async function rotateEgress(reason) {
 
 'use strict';
 
+// ---- link store ----------------------------------------------------------
+// Client links used to live only in API responses. They now have a dedicated
+// directory so they can be found over SFTP without guessing:
+//
+//   <LINKS_DIR>/relay.txt    vless-reality + tuic (vpngate-relay)
+//   <LINKS_DIR>/cf.txt       vless-ws over cloudflared (vpngate-cf)
+//   <LINKS_DIR>/tunnel.txt   public https origin for the node itself
+//   <LINKS_DIR>/all.txt      every link from every provider, one per line
+//
+// LINKS_DIR defaults to <LOG_DIR>/links. The directory is separate from the
+// log files on purpose: the log sweeper truncates *.log, and a link file must
+// never be truncated.
+
+const LINKS_DIR = path.resolve(env.LINKS_DIR || path.join(LOG_DIR, 'links'));
+const LINKS_ALL_FILE = path.join(LINKS_DIR, 'all.txt');
+
+// name -> { title, lines: string[], updatedAt }
+const linkEntries = new Map();
+
+function linksEnsureDir() {
+  try {
+    fs.mkdirSync(LINKS_DIR, { recursive: true, mode: 0o700 });
+  } catch {}
+}
+
+function linksFileFor(name) {
+  return path.join(LINKS_DIR, `${name}.txt`);
+}
+
+function linksRender(name) {
+  const e = linkEntries.get(name);
+  if (!e) return '';
+  const head = [
+    `# ${e.title || name}`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${e.updatedAt}`,
+    '',
+  ];
+  return head.concat(e.lines, ['']).join('\n');
+}
+
+async function linksFlushAll() {
+  const now = new Date().toISOString();
+  const blocks = [];
+  for (const [name, e] of linkEntries) {
+    blocks.push(`## ${name} (${e.updatedAt})`, ...e.lines, '');
+  }
+  const all = [
+    `# all client links`,
+    `# template ${TEMPLATE} version ${VERSION}`,
+    `# updated ${now}`,
+    '',
+  ].concat(blocks, ['']).join('\n');
+  try {
+    await fsp.writeFile(LINKS_ALL_FILE, all, { mode: 0o600 });
+  } catch (e) {
+    log('links all.txt write failed:', e.message);
+  }
+}
+
+// Replace one provider's links. Called every time that provider's state settles,
+// so the files always describe the live configuration and never a stale one.
+async function linksPut(name, lines, title) {
+  if (!name) return;
+  const arr = (Array.isArray(lines) ? lines : [lines])
+    .filter((l) => typeof l === 'string' && l.length > 0);
+  linkEntries.set(name, {
+    title: title || name,
+    lines: arr,
+    updatedAt: new Date().toISOString(),
+  });
+  linksEnsureDir();
+  try {
+    await fsp.writeFile(linksFileFor(name), linksRender(name), { mode: 0o600 });
+  } catch (e) {
+    log(`links ${name}.txt write failed:`, e.message);
+  }
+  await linksFlushAll();
+  for (const l of arr) log(l);
+  log(`links updated: ${linksFileFor(name)}`);
+}
+
+async function linksRemove(name) {
+  linkEntries.delete(name);
+  try { await fsp.unlink(linksFileFor(name)); } catch {}
+  await linksFlushAll();
+}
+
+// Every link currently known, as a flat list, for the management API and for
+// the console to display without reading files.
+function linksView() {
+  const providers = {};
+  const all = [];
+  for (const [name, e] of linkEntries) {
+    providers[name] = { title: e.title, updatedAt: e.updatedAt, lines: e.lines };
+    all.push(...e.lines);
+  }
+  return {
+    dir: LINKS_DIR,
+    allFile: LINKS_ALL_FILE,
+    files: [...linkEntries.keys()].map((n) => linksFileFor(n)),
+    links: all,
+    providers,
+  };
+}
+
+linksEnsureDir();
+
+// A node with no relay/tunnel still needs a file saying where it is, otherwise
+// the directory looks broken instead of "nothing to publish here".
+async function linksWriteBootstrap() {
+  const base = PUBLIC_URL || '';
+  const lines = base
+    ? [`url=${base}`, `healthz=${base}/healthz`, `status=${base}/_zen/node/v1/status`]
+    : [`# no public url: set PUBLIC_URL, or enable a tunnel template (CF_QUICK=1)`];
+  await linksPut('node', lines, 'node public address');
+}
+
+// /links on the management API: the same data, without reading the filesystem.
+handleControl = (function (orig) {
+  return async function (req, res, u) {
+    const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+    if (p === '/links' || p.startsWith('/links/')) {
+      if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+      if (req.method === 'POST' && p === '/links/refresh') {
+        await linksWriteBootstrap();
+      }
+      return json(res, 200, linksView());
+    }
+    return orig(req, res, u);
+  };
+})(handleControl);
+
+manifest = (function (orig) {
+  return function () {
+    const m = orig();
+    if (!m.capabilities.includes('links')) m.capabilities.push('links');
+    m.linksPath = '/_zen/node/v1/links';
+    m.linksDir = LINKS_DIR;
+    return m;
+  };
+})(manifest);
+
+status = (function (orig) {
+  return async function () {
+    const s = await orig();
+    s.links = { dir: LINKS_DIR, providers: [...linkEntries.keys()] };
+    return s;
+  };
+})(status);
+
+startAll = (function (orig) {
+  return async function () {
+    // Publish the node's own address even when bootstrap fails: the links
+    // directory must never be empty just because the egress is unhappy.
+    await linksWriteBootstrap().catch((e) => log('links bootstrap failed:', e.message));
+    return orig();
+  };
+})(startAll);
+
+'use strict';
+
 // ---- curl provisioning for hosts without curl -----------------------------
 // The vpngate selection script shells out to `curl`. On minimal hosts (no
 // curl in PATH) we fetch the static curl binary from the release and prepend
@@ -1999,7 +2161,7 @@ function createRelay(ctx) {
   const {
     fs, fsp, path, crypto, net, dgram, env, LOG_DIR, log, runCommand, state,
     SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL, startSingbox,
-    TEMPLATE, VERSION,
+    TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
   } = ctx;
 
   const tcpPort = relayInt(env.RELAY_TCP_PORT);
@@ -2012,7 +2174,6 @@ function createRelay(ctx) {
   const keyPath = path.join(LOG_DIR, 'relay-key.pem');
 
   let creds = null;
-  const LINKS_FILE = path.join(LOG_DIR, 'relay-links.txt');
 
   state.relay = { enabled, tcpPort, udpPort, error: '', egressFallback: false };
 
@@ -2148,18 +2309,37 @@ function createRelay(ctx) {
     await fsp.rename(tmp, p);
   }
 
+  // Publish links independently of the sing-box config. This runs at boot even
+  // when the egress never comes up, so relay.txt always exists.
+  async function publishLinks() {
+    if (!enabled) {
+      await linksPut('relay', [
+        '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT',
+        '[vless-reality] disabled',
+        '[tuic] disabled',
+      ], 'relay client links (vless-reality, tuic)');
+      return;
+    }
+    try {
+      await fsp.mkdir(LOG_DIR, { recursive: true });
+      await loadCreds();
+      // TUIC pins the self-signed cert by sha256, so the cert must exist before
+      // the link is published or the fingerprint line would be missing.
+      if (udpPort) await ensureCert();
+      await persistLinks();
+    } catch (e) {
+      log('relay links publish failed:', e.message);
+      await linksPut('relay', [
+        `# links unavailable: ${e.message}`,
+        '[vless-reality] pending',
+        '[tuic] pending',
+      ], 'relay client links (vless-reality, tuic)');
+    }
+  }
+
   async function prepare(cfgPath) {
     if (!enabled) {
-      // No relay configured: still leave a file explaining that, so nobody
-      // goes looking for links that were never produced.
-      try {
-        await fsp.mkdir(LOG_DIR, { recursive: true });
-        await fsp.writeFile(LINKS_FILE,
-          `# generated ${new Date().toISOString()}\n`
-          + `# template ${TEMPLATE} version ${VERSION}\n`
-          + '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT\n'
-          + '[vless-reality] disabled\n\n[tuic] disabled\n', { mode: 0o600 });
-      } catch {}
+      await publishLinks();
       return;
     }
     try {
@@ -2218,45 +2398,29 @@ function createRelay(ctx) {
     }
   }
 
-  // Client links used to exist only in the /relay response, so anyone without
-  // API access had no way to find them. Write them to a file AND log them.
+  // Client links used to exist only in the /relay response. They are published
+  // through the shared link store so they land in <LINKS_DIR>/relay.txt and in
+  // all.txt alongside every other provider's links.
   async function persistLinks() {
     try {
       const v = view();
       const lines = [];
-      lines.push(`# generated ${new Date().toISOString()}`);
-      lines.push(`# template ${TEMPLATE} version ${VERSION}`);
       if (!v.host) {
         lines.push('# host unknown: set PUBLIC_URL (or RELAY_HOST) so the links are usable');
       }
       if (v.tcp && v.tcp.link) {
-        lines.push('');
         lines.push(`[vless-reality] ${v.tcp.link}`);
       } else {
-        lines.push('');
         lines.push('[vless-reality] disabled');
       }
       if (v.udp && v.udp.link) {
-        lines.push('');
         lines.push(`[tuic] ${v.udp.link}`);
         if (v.udp.certSha256) lines.push(`[tuic-cert-sha256] ${v.udp.certSha256}`);
       } else {
-        lines.push('');
         lines.push('[tuic] disabled');
       }
-      if (v.error) {
-        lines.push('');
-        lines.push(`[note] ${v.error}`);
-      }
-      lines.push('');
-      const body = lines.join('\n');
-      await atomicWrite(LINKS_FILE, body, 0o600);
-      for (const l of body.split('\n')) {
-        if (l.startsWith('[vless-reality]') || l.startsWith('[tuic]') || l.startsWith('[tuic-cert-sha256]')) {
-          log(l);
-        }
-      }
-      log(`relay links written to ${LINKS_FILE}`);
+      if (v.error) lines.push(`[note] ${v.error}`);
+      await linksPut('relay', lines, 'relay client links (vless-reality, tuic)');
     } catch (e) {
       log('relay links persist failed:', e.message);
     }
@@ -2309,7 +2473,7 @@ function createRelay(ctx) {
       if (!creds) {
         try { await loadCreds(); } catch {}
       }
-      return json(res, 200, { ...view(), linksFile: LINKS_FILE });
+      return json(res, 200, { ...view(), linksFile: linksFileFor('relay'), linksDir: LINKS_DIR });
     }
     if (req.method === 'POST' && p === '/relay/rotate') {
       try { await fsp.unlink(credFile); } catch {}
@@ -2324,6 +2488,7 @@ function createRelay(ctx) {
   return {
     enabled,
     prepare,
+    publishLinks,
     api,
     view,
     probeTools,
@@ -2390,7 +2555,7 @@ const relay = createRelay({
   env, LOG_DIR, log, runCommand, state,
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
-  TEMPLATE, VERSION,
+  TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the
@@ -2434,6 +2599,15 @@ if (relay.enabled) {
     }
     return _relayHandleControl(req, res, u);
   };
+
+  // Publish links at boot, not only once startAll reaches startSingbox: on a
+  // host whose egress fails, startAll aborts before sing-box ever runs and the
+  // operator would find no relay.txt at all.
+  setTimeout(() => {
+    relay.publishLinks()
+      .then(() => log('relay links pre-published'))
+      .catch((e) => log('relay pre-publish skipped:', e.message));
+  }, 800).unref?.();
 
   const _relayStatus = status;
   status = async function () {

@@ -129,6 +129,16 @@ jobs:
           cat /tmp/status.json
           grep -q '"state":"running"' /tmp/status.json
 
+          echo "links directory"
+          test -d ".zen-${{ matrix.template }}/links"
+          find ".zen-${{ matrix.template }}/links" -type f | sort
+          test -f ".zen-${{ matrix.template }}/links/node.txt"
+          test -f ".zen-${{ matrix.template }}/links/all.txt"
+          cat ".zen-${{ matrix.template }}/links/all.txt"
+          curl -fsS -H "Authorization: Bearer test" \
+            "http://127.0.0.1:$PORT/_zen/node/v1/links" > /tmp/links.json
+          python3 -c "import json;d=json.load(open('/tmp/links.json'));assert 'node' in d['providers'],d;print('links ok',d['dir'])"
+
           echo "auth required"
           if curl -fsS "http://127.0.0.1:$PORT/_zen/node/v1/status" >/dev/null 2>&1; then
             echo "expected 401 without token"

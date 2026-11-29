@@ -166,7 +166,7 @@ function createRelay(ctx) {
   const {
     fs, fsp, path, crypto, net, dgram, env, LOG_DIR, log, runCommand, state,
     SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL, startSingbox,
-    TEMPLATE, VERSION,
+    TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
   } = ctx;
 
   const tcpPort = relayInt(env.RELAY_TCP_PORT);
@@ -179,7 +179,6 @@ function createRelay(ctx) {
   const keyPath = path.join(LOG_DIR, 'relay-key.pem');
 
   let creds = null;
-  const LINKS_FILE = path.join(LOG_DIR, 'relay-links.txt');
 
   state.relay = { enabled, tcpPort, udpPort, error: '', egressFallback: false };
 
@@ -315,18 +314,37 @@ function createRelay(ctx) {
     await fsp.rename(tmp, p);
   }
 
+  // Publish links independently of the sing-box config. This runs at boot even
+  // when the egress never comes up, so relay.txt always exists.
+  async function publishLinks() {
+    if (!enabled) {
+      await linksPut('relay', [
+        '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT',
+        '[vless-reality] disabled',
+        '[tuic] disabled',
+      ], 'relay client links (vless-reality, tuic)');
+      return;
+    }
+    try {
+      await fsp.mkdir(LOG_DIR, { recursive: true });
+      await loadCreds();
+      // TUIC pins the self-signed cert by sha256, so the cert must exist before
+      // the link is published or the fingerprint line would be missing.
+      if (udpPort) await ensureCert();
+      await persistLinks();
+    } catch (e) {
+      log('relay links publish failed:', e.message);
+      await linksPut('relay', [
+        `# links unavailable: ${e.message}`,
+        '[vless-reality] pending',
+        '[tuic] pending',
+      ], 'relay client links (vless-reality, tuic)');
+    }
+  }
+
   async function prepare(cfgPath) {
     if (!enabled) {
-      // No relay configured: still leave a file explaining that, so nobody
-      // goes looking for links that were never produced.
-      try {
-        await fsp.mkdir(LOG_DIR, { recursive: true });
-        await fsp.writeFile(LINKS_FILE,
-          `# generated ${new Date().toISOString()}\n`
-          + `# template ${TEMPLATE} version ${VERSION}\n`
-          + '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT\n'
-          + '[vless-reality] disabled\n\n[tuic] disabled\n', { mode: 0o600 });
-      } catch {}
+      await publishLinks();
       return;
     }
     try {
@@ -385,45 +403,29 @@ function createRelay(ctx) {
     }
   }
 
-  // Client links used to exist only in the /relay response, so anyone without
-  // API access had no way to find them. Write them to a file AND log them.
+  // Client links used to exist only in the /relay response. They are published
+  // through the shared link store so they land in <LINKS_DIR>/relay.txt and in
+  // all.txt alongside every other provider's links.
   async function persistLinks() {
     try {
       const v = view();
       const lines = [];
-      lines.push(`# generated ${new Date().toISOString()}`);
-      lines.push(`# template ${TEMPLATE} version ${VERSION}`);
       if (!v.host) {
         lines.push('# host unknown: set PUBLIC_URL (or RELAY_HOST) so the links are usable');
       }
       if (v.tcp && v.tcp.link) {
-        lines.push('');
         lines.push(`[vless-reality] ${v.tcp.link}`);
       } else {
-        lines.push('');
         lines.push('[vless-reality] disabled');
       }
       if (v.udp && v.udp.link) {
-        lines.push('');
         lines.push(`[tuic] ${v.udp.link}`);
         if (v.udp.certSha256) lines.push(`[tuic-cert-sha256] ${v.udp.certSha256}`);
       } else {
-        lines.push('');
         lines.push('[tuic] disabled');
       }
-      if (v.error) {
-        lines.push('');
-        lines.push(`[note] ${v.error}`);
-      }
-      lines.push('');
-      const body = lines.join('\n');
-      await atomicWrite(LINKS_FILE, body, 0o600);
-      for (const l of body.split('\n')) {
-        if (l.startsWith('[vless-reality]') || l.startsWith('[tuic]') || l.startsWith('[tuic-cert-sha256]')) {
-          log(l);
-        }
-      }
-      log(`relay links written to ${LINKS_FILE}`);
+      if (v.error) lines.push(`[note] ${v.error}`);
+      await linksPut('relay', lines, 'relay client links (vless-reality, tuic)');
     } catch (e) {
       log('relay links persist failed:', e.message);
     }
@@ -476,7 +478,7 @@ function createRelay(ctx) {
       if (!creds) {
         try { await loadCreds(); } catch {}
       }
-      return json(res, 200, { ...view(), linksFile: LINKS_FILE });
+      return json(res, 200, { ...view(), linksFile: linksFileFor('relay'), linksDir: LINKS_DIR });
     }
     if (req.method === 'POST' && p === '/relay/rotate') {
       try { await fsp.unlink(credFile); } catch {}
@@ -491,6 +493,7 @@ function createRelay(ctx) {
   return {
     enabled,
     prepare,
+    publishLinks,
     api,
     view,
     probeTools,
