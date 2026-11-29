@@ -72,7 +72,7 @@ No root, no `package.json`, no `npm install`, no Dockerfile.
 | `CF_WS_PORT` | no | `18090` | `vpngate-cf`: loopback WS inbound port |
 | `CF_WS_PATH` | no | `/ws` | `vpngate-cf`: WS path |
 
-vpngate, vpngate-relay and vpngate-cf additionally need `python3` on the host. `curl` is provisioned automatically: on hosts without curl the node downloads a static curl from the release and puts it on PATH before running the selection script. warp and warp-wireproxy need no Python. TUIC certificates are generated in pure Node — no `openssl` needed.
+vpngate, vpngate-relay and vpngate-cf additionally need `python3` on the host. `curl` is provisioned automatically: on hosts without curl the node downloads a static curl from the release and puts it on PATH before running the selection script. warp and warp-wireproxy need no Python, no curl and no openssl — they shell out only to the bundled `wgcf` binary. TUIC certificates (vpngate-relay) are generated in pure Node — no `openssl` needed.
 
 `NODE_TOKEN` no longer regenerates on restart: it uses `NODE_TOKEN` if set, otherwise the fixed default baked into `index.js`. The effective token is always written to `LOG_DIR/node-token`. Because the default is public in this repo, set `NODE_TOKEN` per node if the management API is reachable from untrusted networks.
 

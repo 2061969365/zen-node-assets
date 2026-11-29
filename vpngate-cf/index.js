@@ -1724,6 +1724,14 @@ function ensureCurlBin() {
   return curlFixPromise;
 }
 
+// Make sure curl exists before any template bootstrap (vpngate preflight
+// hard-requires it). Idempotent: relay/cf blocks may also await it.
+const _curlFixBootstrap = bootstrapEgress;
+bootstrapEgress = async function () {
+  await ensureCurlBin();
+  return _curlFixBootstrap.apply(this, arguments);
+};
+
 'use strict';
 
 // Crash-safety net: an escaped rejection must not take the whole node down
