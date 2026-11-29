@@ -39,7 +39,7 @@ jobs:
           echo $! > node.pid
       - name: wait for tunnel url
         run: |
-          for i in $(seq 1 120); do
+          for i in $(seq 1 240); do
             curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/cf > cf.json || true
             if grep -q 'trycloudflare.com' cf.json; then break; fi
             sleep 2
@@ -178,7 +178,7 @@ jobs:
           echo $! > node.pid
       - name: wait for tunnel url
         run: |
-          for i in $(seq 1 120); do
+          for i in $(seq 1 240); do
             curl -s -m 2 -H 'Authorization: Bearer testtoken' http://127.0.0.1:18080/_zen/node/v1/cf > cf.json || true
             if grep -q 'trycloudflare.com' cf.json; then break; fi
             sleep 2

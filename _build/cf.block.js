@@ -137,6 +137,37 @@ async function cfWaitUrl(timeoutMs) {
   return '';
 }
 
+// Quick tunnels print "it may take some time to be reachable": the URL exists
+// before the edge actually routes to us. Probe through the public URL and only
+// declare the tunnel ready once an origin response (200-499) comes back; 5xx
+// / timeouts are Cloudflare error pages and do NOT count. Give up after
+// windowMs so a dead URL is restarted instead of advertised.
+async function cfProbeReachable(url, windowMs) {
+  const https = require('https');
+  const target = `${url.replace(/\/+$/, '')}${CF_WS_PATH}`;
+  const deadline = Date.now() + (windowMs || 150000);
+  let last = 'no attempt';
+  while (Date.now() < deadline) {
+    try {
+      const status = await new Promise((resolve, reject) => {
+        const req = https.get(target, { timeout: 6000, headers: { 'User-Agent': 'zen-cf-probe' } }, (res) => {
+          res.resume();
+          resolve(res.statusCode || 0);
+        });
+        req.on('timeout', () => req.destroy(new Error('probe timeout')));
+        req.on('error', reject);
+      });
+      if (status >= 200 && status < 500) return true;
+      last = `status ${status}`;
+    } catch (e) {
+      last = e.message;
+    }
+    await sleep(3000);
+  }
+  log(`cf probe gave up: ${last}`);
+  return false;
+}
+
 async function cfStart() {
   if (!CF_ENABLED || cfStarting) return;
   if (cfChild && !cfChild.exited) return;
@@ -162,13 +193,17 @@ async function cfStart() {
       env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
     });
     cfChild.start();
+    let url;
     if (CF_QUICK) {
-      const url = await cfWaitUrl(120000);
+      url = await cfWaitUrl(120000);
       if (!url) throw new Error('cloudflared quick tunnel url not found');
-      state.cf.url = url;
     } else {
-      state.cf.url = `https://${CF_HOSTNAME}`;
+      url = `https://${CF_HOSTNAME}`;
     }
+    if (!(await cfProbeReachable(url))) {
+      throw new Error('tunnel url not reachable after propagation window');
+    }
+    state.cf.url = url;
     state.cf.error = '';
     cfFailStreak = 0;
     log('cloudflared ready:', state.cf.url);

@@ -23,7 +23,7 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['curlfix.js', 'cf.block.js'],
-    version: '2026.11.28.4',
+    version: '2026.11.29.2',
   },
 ];
 
