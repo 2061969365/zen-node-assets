@@ -917,16 +917,23 @@ let egressFails = 0;
 // rather than a healthy idle one. Cheap: no network, no child spawn.
 let heartbeatTimer = null;
 let lastHeartbeatAt = 0;
+function heartbeatLine() {
+  const now = Date.now();
+  lastHeartbeatAt = now;
+  const up = Math.round((now - state.startedAt) / 1000);
+  const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
+  log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
+    + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+}
+
 function startHeartbeat() {
   if (heartbeatTimer || HEARTBEAT_SEC <= 0) return;
+  // One line immediately so the log proves liveness from the very first second
+  // instead of staying silent for the whole first interval.
+  heartbeatLine();
   heartbeatTimer = setInterval(() => {
-    const now = Date.now();
-    if (now - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
-    lastHeartbeatAt = now;
-    const up = Math.round((now - state.startedAt) / 1000);
-    const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
-    log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
-      + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+    if (Date.now() - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
+    heartbeatLine();
   }, Math.min(60000, HEARTBEAT_SEC * 1000));
   if (heartbeatTimer.unref) heartbeatTimer.unref();
 }

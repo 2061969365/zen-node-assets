@@ -156,10 +156,19 @@ async function cfxStart() {
       env: { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
     });
     cfxChild.start();
-    const base = CFX_QUICK ? await cfxWaitUrl(120000) : `https://${CFX_HOSTNAME}`;
-    if (!base) throw new Error('cloudflared did not print a tunnel url');
-    cfxPendingUrl = base;
-    await cfxConfirm(base);
+    // Resolve the printed URL only. Confirm-as-routed runs in the background:
+    // the management API must answer within a normal HTTP timeout, and a quick
+    // tunnel can legitimately take minutes to become routable.
+    cfxUrlTask = (async () => {
+      const base = CFX_QUICK ? await cfxWaitUrl(120000) : `https://${CFX_HOSTNAME}`;
+      if (!base) throw new Error('cloudflared did not print a tunnel url');
+      cfxPendingUrl = base;
+      await cfxConfirm(base);
+    })().catch((e) => {
+      cfxFails++;
+      state.cfTunnel.error = e.message;
+      log('cf tunnel url resolve failed:', e.message);
+    });
   } catch (e) {
     cfxFails++;
     state.cfTunnel.error = e.message;
@@ -174,6 +183,7 @@ async function cfxStart() {
 }
 
 let cfxStopped = false;
+let cfxUrlTask = null;
 
 let cfxPendingUrl = '';
 
@@ -200,6 +210,11 @@ async function cfxConfirm(base) {
 async function cfxStop() {
   cfxStopped = true;
   cfxPendingUrl = '';
+  const pending = cfxUrlTask;
+  cfxUrlTask = null;
+  if (pending) {
+    try { await pending; } catch {}
+  }
   const child = cfxChild;
   cfxChild = null;
   state.cfTunnel.url = '';
@@ -258,7 +273,15 @@ if (CFX_ENABLED) {
       if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
       if (req.method === 'POST' && p === '/tunnel/restart') {
         await cfxStop();
-        await cfxStart();
+        cfxStart().catch((e) => log('cf tunnel restart failed:', e.message));
+        return json(res, 202, {
+          starting: true,
+          mode: state.cfTunnel.mode,
+          target: `${CFX_PROTO}://127.0.0.1:${CFX_TARGET_PORT}`,
+          url: '',
+          pendingUrl: cfxPendingUrl,
+          error: '',
+        });
       }
       return json(res, 200, {
         enabled: CFX_ENABLED,

@@ -94,6 +94,9 @@ jobs:
           assert d['templateType'] == 'warp-wireproxy-tunnel', d.get('templateType')
           print('status through tunnel:', d['templateType'], d['version'], 'publicUrl=', d.get('publicUrl'))
           assert 'trycloudflare.com' in (d.get('publicUrl') or ''), d.get('publicUrl')
+          t = d.get('cfTunnel') or {}
+          assert t.get('ready') is True, t
+          assert 'trycloudflare.com' in (t.get('url') or ''), t
           PY
 
           # And the token is still enforced: no bearer must not be 200.
@@ -101,6 +104,15 @@ jobs:
             "$URL/_zen/node/v1/status" || true)
           echo "unauthenticated status code=$code"
           test "$code" = "401"
+
+      - name: node log shows tunnel lifecycle
+        run: |
+          set -euo pipefail
+          grep -q 'cf tunnel ready (quick)' node.out
+          grep -q 'public url set from tunnel: https://' node.out
+          grep -q 'heartbeat phase=' node.out
+          echo "tunnel lifecycle lines:"
+          grep -E 'cf tunnel|public url set|heartbeat phase=' node.out | head -10
 
       - name: manifest advertises the tunnel
         run: |
@@ -117,19 +129,33 @@ jobs:
           print('manifest ok:', m['publicUrl'])
           PY
 
-      - name: restart via API
+      - name: restart via API (202 = accepted, then a NEW url must appear)
         run: |
           set -euo pipefail
           URL=$(cat tunnel_url.txt)
-          curl -s --noproxy '*' -m 20 -X POST -H 'Authorization: Bearer testtoken' \
-            "$URL/_zen/node/v1/tunnel/restart" -o restart.json
-          cat restart.json
-          python3 - <<'PY'
-          import json
-          r = json.load(open('restart.json'))
-          assert 'trycloudflare.com' in (r.get('url') or ''), r
-          print('restart ok:', r['url'])
-          PY
+          code=$(curl -s --noproxy '*' -o restart.json -w '%{http_code}' -m 30 -X POST \
+            -H 'Authorization: Bearer testtoken' "$URL/_zen/node/v1/tunnel/restart" || true)
+          echo "restart code=$code"; cat restart.json
+          test "$code" = "202"
+          python3 -c "import json;r=json.load(open('restart.json'));assert r['starting'] is True,r;print('accepted')"
+
+          # The restarted tunnel must publish a freshly routed url.
+          for i in $(seq 1 120); do
+            curl -s -m 3 -H 'Authorization: Bearer testtoken' \
+              http://127.0.0.1:18080/_zen/node/v1/tunnel > tunnel2.json || true
+            if python3 -c "import json,sys;r=json.load(open('tunnel2.json'));sys.exit(0 if r.get('url') else 1)" 2>/dev/null; then break; fi
+            sleep 3
+          done
+          cat tunnel2.json
+          URL2=$(python3 -c "import json;print(json.load(open('tunnel2.json'))['url'])")
+          echo "new url: $URL2"
+          for i in $(seq 1 30); do
+            code=$(curl -s --noproxy '*' -o /tmp/h2 -w '%{http_code}' -m 15 "$URL2/healthz" || true)
+            [ "$code" = "200" ] && break
+            sleep 4
+          done
+          echo "new url healthz=$code"; test "$code" = "200"
+          grep -q '"ok": *true' /tmp/h2
 
       - name: dump logs on failure
         if: failure()
