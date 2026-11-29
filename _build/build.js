@@ -7,15 +7,15 @@ const core = fs.readFileSync(path.join(__dirname, 'core.js'), 'utf8');
 const update = fs.readFileSync(path.join(__dirname, 'update.block.js'), 'utf8');
 
 const targets = [
-  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['curlfix.js'], version: '2026.11.29.1' },
-  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', version: '2026.11.27.16' },
+  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['curlfix.js'], version: '2026.11.30.1' },
+  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', version: '2026.11.30.1' },
   {
     template: 'vpngate-relay',
     nodeId: 'vpngate-relay-1',
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['curlfix.js', 'relay-core.js', 'relay.block.js'],
-    version: '2026.11.28.4',
+    version: '2026.11.30.1',
   },
   {
     template: 'vpngate-cf',
@@ -23,7 +23,7 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['curlfix.js', 'cf.block.js'],
-    version: '2026.11.29.2',
+    version: '2026.11.30.1',
   },
 ];
 

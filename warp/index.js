@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp';
-const VERSION = '2026.11.27.16';
+const VERSION = '2026.11.30.1';
 const DEFAULT_NODE_ID = 'warp-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -79,6 +79,14 @@ let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
 const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 90 : env.ROTATE_429_GRACE_SEC));
 const BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 8 : env.BOOT_PROBE_TRIES));
 const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
+// Boot probing: a 429 means the free quota for this egress IP is gone, so it
+// is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
+// cold gateway or a transient blip -- retry the same egress instead of burning
+// a fresh WARP account on every attempt.
+const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
+const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
+const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
+const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
 let ROTATE_429_THRESHOLD = Math.max(0, Number(env.ROTATE_429_THRESHOLD == null ? 1 : env.ROTATE_429_THRESHOLD));
@@ -119,7 +127,9 @@ let logOps = 0;
 
 function redact(line) {
   let s = String(line);
-  if (NODE_TOKEN) s = s.split(NODE_TOKEN).join('***');
+  // Only redact tokens long enough not to shred every word in the log
+  // (a 1-2 char token would otherwise rewrite most of the message).
+  if (NODE_TOKEN && NODE_TOKEN.length >= 8) s = s.split(NODE_TOKEN).join('***');
   s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+\/=-]+/gi, '$1***');
   s = s.replace(/(private_key|PrivateKey|privatekey)(["'\s:=]+)[^\s"',]+/g, '$1$2***');
   return s;
@@ -784,6 +794,8 @@ async function startAll() {
     state.lastRotateAt = Date.now();
     if (useProxy && BOOT_PROBE_TRIES > 0) {
       let bootOk = false;
+      let bootFails = 0;
+      let bootRotations = 0;
       for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
         let r = null;
         try {
@@ -797,8 +809,19 @@ async function startAll() {
           log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200`);
           break;
         }
+        bootFails++;
         log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
         if (attempt >= BOOT_PROBE_TRIES) break;
+        const canRotate = code === 429
+          && bootFails >= BOOT_PROBE_ROTATE_MIN
+          && bootRotations < BOOT_PROBE_MAX_ROTATE;
+        if (!canRotate) {
+          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+          continue;
+        }
+        bootRotations++;
+        bootFails = 0;
+        log(`boot probe rotating egress (${bootRotations}/${BOOT_PROBE_MAX_ROTATE})`);
         try {
           await rotateEgress('429');
         } catch (e) {
@@ -889,6 +912,24 @@ async function rotate(reason = 'manual') {
 let watchdogTimer = null;
 let gwFails = 0;
 let egressFails = 0;
+
+// Heartbeat: one line every HEARTBEAT_SEC so a silent log means a dead node
+// rather than a healthy idle one. Cheap: no network, no child spawn.
+let heartbeatTimer = null;
+let lastHeartbeatAt = 0;
+function startHeartbeat() {
+  if (heartbeatTimer || HEARTBEAT_SEC <= 0) return;
+  heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    if (now - lastHeartbeatAt < HEARTBEAT_SEC * 1000) return;
+    lastHeartbeatAt = now;
+    const up = Math.round((now - state.startedAt) / 1000);
+    const since = state.lastRotateAt ? Math.round((now - state.lastRotateAt) / 1000) : -1;
+    log(`heartbeat phase=${state.phase} up=${up}s egress=${state.egress.ip || state.egressIp || 'none'}`
+      + ` ip6=${state.egress.ip6 || 'none'} up429=${state.up429} lastRotate=${since < 0 ? 'never' : since + 's ago'}`);
+  }, Math.min(60000, HEARTBEAT_SEC * 1000));
+  if (heartbeatTimer.unref) heartbeatTimer.unref();
+}
 
 function startWatchdog() {
   if (watchdogTimer) return;
@@ -1246,21 +1287,71 @@ server.requestTimeout = 0;
 server.headersTimeout = 65000;
 server.keepAliveTimeout = 65000;
 
+// Exit bookkeeping: panels kill the node with SIGINT/SIGTERM on every restart,
+// and after a restart the reason is only visible in the old log (which the
+// panel usually scrolls away). Record it so the NEXT boot can report why the
+// previous process died instead of leaving a silent gap.
+const EXIT_STATE_FILE = path.join(LOG_DIR, 'last-exit.json');
+let shuttingDown = false;
+
+function recordExit(signal, code) {
+  try {
+    fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.writeFileSync(EXIT_STATE_FILE, JSON.stringify({
+      signal: signal || '',
+      code: code == null ? null : code,
+      at: new Date().toISOString(),
+      uptimeSec: Math.round((Date.now() - state.startedAt) / 1000),
+      phase: state.phase,
+      egress: state.egress.ip || state.egressIp || '',
+    }, null, 2));
+  } catch {}
+}
+
+function reportPreviousExit() {
+  try {
+    const prev = JSON.parse(fs.readFileSync(EXIT_STATE_FILE, 'utf8'));
+    if (!prev || !prev.at) return;
+    const how = prev.signal ? `signal=${prev.signal}` : `code=${prev.code}`;
+    log(`previous exit: ${how} at ${prev.at} after ${prev.uptimeSec}s (phase=${prev.phase} egress=${prev.egress || 'none'})`);
+  } catch {}
+}
+
 async function shutdown(signal) {
+  if (shuttingDown) {
+    log(`${signal} received while already shutting down`);
+    return;
+  }
+  shuttingDown = true;
   log(`${signal} received, shutting down`);
+  recordExit(signal, 0);
   try { await stopAll(); } catch {}
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
 
+// Some panels send SIGINT when the console websocket detaches, which would
+// kill a perfectly healthy node and cost minutes of downtime. IGNORE_SIGINT=1
+// keeps the node alive on SIGINT; SIGTERM always stops it.
+const IGNORE_SIGINT = String(env.IGNORE_SIGINT || '') === '1';
 process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGINT', () => {
+  if (IGNORE_SIGINT) {
+    log('SIGINT ignored (IGNORE_SIGINT=1); node keeps running');
+    return;
+  }
+  shutdown('SIGINT');
+});
+// A normal shutdown already recorded the real signal; do not overwrite it.
+process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 
 server.listen(PORT, '0.0.0.0', () => {
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
+  reportPreviousExit();
   startWatchdog();
   startLogSweeper();
+  startHeartbeat();
   startAll().catch((e) => log('bootstrap failed:', e.message));
 });
 
