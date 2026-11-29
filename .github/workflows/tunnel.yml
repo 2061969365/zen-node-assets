@@ -132,12 +132,16 @@ jobs:
       - name: restart via API (202 = accepted, then a NEW url must appear)
         run: |
           set -euo pipefail
-          URL=$(cat tunnel_url.txt)
-          code=$(curl -s --noproxy '*' -o restart.json -w '%{http_code}' -m 30 -X POST \
-            -H 'Authorization: Bearer testtoken' "$URL/_zen/node/v1/tunnel/restart" || true)
+          # Restart through the LOCAL port on purpose: restarting a tunnel by
+          # calling it through itself is self-defeating (the reply rides the
+          # connection being closed). Public reachability is asserted separately
+          # against the freshly issued URL below.
+          code=$(curl -s -o restart.json -w '%{http_code}' -m 30 -X POST \
+            -H 'Authorization: Bearer testtoken' \
+            "http://127.0.0.1:18080/_zen/node/v1/tunnel/restart" || true)
           echo "restart code=$code"; cat restart.json
           test "$code" = "202"
-          python3 -c "import json;r=json.load(open('restart.json'));assert r['starting'] is True,r;print('accepted')"
+          python3 -c "import json;r=json.load(open('restart.json'));assert r['starting'] is True,r;print('accepted, previous url:',r.get('previousUrl'))"
 
           # The restarted tunnel must publish a freshly routed url.
           for i in $(seq 1 120); do

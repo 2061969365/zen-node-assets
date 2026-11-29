@@ -1392,10 +1392,11 @@ process.on('SIGINT', () => {
 // A normal shutdown already recorded the real signal; do not overwrite it.
 process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 
+reportPreviousExit();
+
 server.listen(PORT, '0.0.0.0', () => {
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
-  reportPreviousExit();
   startWatchdog();
   startLogSweeper();
   startHeartbeat();

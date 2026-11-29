@@ -272,16 +272,24 @@ if (CFX_ENABLED) {
     if (p === '/tunnel' || p.startsWith('/tunnel/')) {
       if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
       if (req.method === 'POST' && p === '/tunnel/restart') {
-        await cfxStop();
-        cfxStart().catch((e) => log('cf tunnel restart failed:', e.message));
-        return json(res, 202, {
+        const prev = state.cfTunnel.url;
+        // Answer BEFORE tearing the tunnel down: this request may itself have
+        // arrived through the tunnel being restarted, and killing cloudflared
+        // first turns the reply into a Cloudflare 502.
+        json(res, 202, {
           starting: true,
           mode: state.cfTunnel.mode,
           target: `${CFX_PROTO}://127.0.0.1:${CFX_TARGET_PORT}`,
+          previousUrl: prev,
           url: '',
-          pendingUrl: cfxPendingUrl,
           error: '',
         });
+        setTimeout(() => {
+          cfxStop()
+            .then(() => cfxStart())
+            .catch((e) => log('cf tunnel restart failed:', e.message));
+        }, 500).unref?.();
+        return;
       }
       return json(res, 200, {
         enabled: CFX_ENABLED,

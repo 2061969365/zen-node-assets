@@ -146,12 +146,19 @@ jobs:
           grep -q '"signal": "SIGINT"' ".zen-${{ matrix.template }}/last-exit.json"
 
           echo "restart reports previous exit"
+          # Wait for the first process to release the port, otherwise the second
+          # one dies on EADDRINUSE before it can log the history.
+          for i in $(seq 1 20); do
+            kill -0 "$node_pid" 2>/dev/null || break
+            sleep 0.5
+          done
           node "${{ matrix.template }}/index.js" > /tmp/node-${{ matrix.template }}2.log 2>&1 &
           node_pid=$!
           for i in $(seq 1 40); do
             grep -q "previous exit: signal=SIGINT" /tmp/node-${{ matrix.template }}2.log && break
             sleep 1
           done
+          cat /tmp/node-${{ matrix.template }}2.log | head -20
           grep -q "previous exit: signal=SIGINT" /tmp/node-${{ matrix.template }}2.log
 
           echo "v1 sse"
