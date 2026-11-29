@@ -105,6 +105,22 @@ jobs:
           echo "unauthenticated status code=$code"
           test "$code" = "401"
 
+      - name: tunnel url is written to a file
+        run: |
+          set -euo pipefail
+          test -f .zen-tunnel/tunnel-url.txt
+          echo "=== tunnel-url.txt ==="
+          cat .zen-tunnel/tunnel-url.txt
+          grep -q '^url=https://.*trycloudflare.com' .zen-tunnel/tunnel-url.txt
+          grep -q '^healthz=https://.*/healthz' .zen-tunnel/tunnel-url.txt
+          grep -q '^target=http://127.0.0.1:18080' .zen-tunnel/tunnel-url.txt
+          # the url in the file must equal what the API reports
+          FILE_URL=$(sed -n 's/^url=//p' .zen-tunnel/tunnel-url.txt)
+          API_URL=$(cat tunnel_url.txt)
+          echo "file=$FILE_URL api=$API_URL"
+          test "$FILE_URL" = "$API_URL"
+          grep -q "public url $FILE_URL" node.out
+
       - name: node log shows tunnel lifecycle
         run: |
           set -euo pipefail

@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.11.30.1';
+const VERSION = '2026.11.30.3';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1999,6 +1999,7 @@ function createRelay(ctx) {
   const {
     fs, fsp, path, crypto, net, dgram, env, LOG_DIR, log, runCommand, state,
     SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL, startSingbox,
+    TEMPLATE, VERSION,
   } = ctx;
 
   const tcpPort = relayInt(env.RELAY_TCP_PORT);
@@ -2011,6 +2012,7 @@ function createRelay(ctx) {
   const keyPath = path.join(LOG_DIR, 'relay-key.pem');
 
   let creds = null;
+  const LINKS_FILE = path.join(LOG_DIR, 'relay-links.txt');
 
   state.relay = { enabled, tcpPort, udpPort, error: '', egressFallback: false };
 
@@ -2147,7 +2149,19 @@ function createRelay(ctx) {
   }
 
   async function prepare(cfgPath) {
-    if (!enabled) return;
+    if (!enabled) {
+      // No relay configured: still leave a file explaining that, so nobody
+      // goes looking for links that were never produced.
+      try {
+        await fsp.mkdir(LOG_DIR, { recursive: true });
+        await fsp.writeFile(LINKS_FILE,
+          `# generated ${new Date().toISOString()}\n`
+          + `# template ${TEMPLATE} version ${VERSION}\n`
+          + '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT\n'
+          + '[vless-reality] disabled\n\n[tuic] disabled\n', { mode: 0o600 });
+      } catch {}
+      return;
+    }
     try {
       await fsp.mkdir(LOG_DIR, { recursive: true });
       await probeTools();
@@ -2192,6 +2206,7 @@ function createRelay(ctx) {
       }
       state.relay.error = notes.join('; ');
       log(`relay ready tcp=${o.tcpPort || 0} udp=${o.udpPort || 0}${state.relay.error ? ` note=${state.relay.error}` : ''}`);
+      await persistLinks();
     } catch (e) {
       state.relay.error = e.message;
       log('relay disabled:', e.message);
@@ -2200,6 +2215,50 @@ function createRelay(ctx) {
         cfg.inbounds = (cfg.inbounds || []).filter((i) => i.tag !== 'relay-vless' && i.tag !== 'relay-tuic');
         await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
       } catch {}
+    }
+  }
+
+  // Client links used to exist only in the /relay response, so anyone without
+  // API access had no way to find them. Write them to a file AND log them.
+  async function persistLinks() {
+    try {
+      const v = view();
+      const lines = [];
+      lines.push(`# generated ${new Date().toISOString()}`);
+      lines.push(`# template ${TEMPLATE} version ${VERSION}`);
+      if (!v.host) {
+        lines.push('# host unknown: set PUBLIC_URL (or RELAY_HOST) so the links are usable');
+      }
+      if (v.tcp && v.tcp.link) {
+        lines.push('');
+        lines.push(`[vless-reality] ${v.tcp.link}`);
+      } else {
+        lines.push('');
+        lines.push('[vless-reality] disabled');
+      }
+      if (v.udp && v.udp.link) {
+        lines.push('');
+        lines.push(`[tuic] ${v.udp.link}`);
+        if (v.udp.certSha256) lines.push(`[tuic-cert-sha256] ${v.udp.certSha256}`);
+      } else {
+        lines.push('');
+        lines.push('[tuic] disabled');
+      }
+      if (v.error) {
+        lines.push('');
+        lines.push(`[note] ${v.error}`);
+      }
+      lines.push('');
+      const body = lines.join('\n');
+      await atomicWrite(LINKS_FILE, body, 0o600);
+      for (const l of body.split('\n')) {
+        if (l.startsWith('[vless-reality]') || l.startsWith('[tuic]') || l.startsWith('[tuic-cert-sha256]')) {
+          log(l);
+        }
+      }
+      log(`relay links written to ${LINKS_FILE}`);
+    } catch (e) {
+      log('relay links persist failed:', e.message);
     }
   }
 
@@ -2250,12 +2309,13 @@ function createRelay(ctx) {
       if (!creds) {
         try { await loadCreds(); } catch {}
       }
-      return json(res, 200, view());
+      return json(res, 200, { ...view(), linksFile: LINKS_FILE });
     }
     if (req.method === 'POST' && p === '/relay/rotate') {
       try { await fsp.unlink(credFile); } catch {}
       creds = null;
       await startSingbox();
+      await persistLinks();
       return json(res, 200, view());
     }
     return json(res, 404, { error: 'not found' });
@@ -2330,6 +2390,7 @@ const relay = createRelay({
   env, LOG_DIR, log, runCommand, state,
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
+  TEMPLATE, VERSION,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the

@@ -15,6 +15,7 @@ const relay = createRelay({
   env, LOG_DIR, log, runCommand, state,
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
+  TEMPLATE, VERSION,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the

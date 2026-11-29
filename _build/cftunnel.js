@@ -31,6 +31,7 @@ const CFX_LOG = path.join(LOG_DIR, 'cloudflared-node.log');
 // The URL itself is kept and re-checked by the watchdog; cloudflared is not
 // respawned, because respawning only produces yet another unrouted hostname.
 const CFX_PROBE_SEC = Math.max(30, Number(env.CF_PROBE_SEC || 90));
+const CFX_URL_FILE = path.join(LOG_DIR, 'tunnel-url.txt');
 
 state.cfTunnel = { enabled: CFX_ENABLED, mode: CFX_QUICK ? 'quick' : 'named', url: '', error: '' };
 
@@ -187,6 +188,29 @@ let cfxUrlTask = null;
 
 let cfxPendingUrl = '';
 
+// The public address has to be readable without hitting the management API
+// over the tunnel it describes. One file, one log line, always the live value.
+async function cfxWriteUrlFile(base) {
+  try {
+    const lines = [
+      `# generated ${new Date().toISOString()}`,
+      `# template ${TEMPLATE} version ${VERSION}`,
+      `# mode ${state.cfTunnel.mode}`,
+      `url=${base}`,
+      `target=${CFX_PROTO}://127.0.0.1:${CFX_TARGET_PORT}`,
+      `healthz=${base}/healthz`,
+      `status=${base}/_zen/node/v1/status`,
+      `manifest=${base}/_zen/node/v1/manifest`,
+      '',
+    ].join('\n');
+    await fsp.writeFile(CFX_URL_FILE, lines, { mode: 0o600 });
+    log(`public url ${base}`);
+    log(`tunnel url written to ${CFX_URL_FILE}`);
+  } catch (e) {
+    log('tunnel url persist failed:', e.message);
+  }
+}
+
 // Once the edge actually routes to us, publish the URL. Until then keep it in
 // cfxPendingUrl so the watchdog can re-check without a new tunnel.
 async function cfxConfirm(base) {
@@ -204,6 +228,7 @@ async function cfxConfirm(base) {
     log(`public url set from tunnel: ${PUBLIC_URL}`);
   }
   log(`cf tunnel ready (${state.cfTunnel.mode}): ${base} -> ${CFX_PROTO}://127.0.0.1:${CFX_TARGET_PORT}`);
+  await cfxWriteUrlFile(base);
   return true;
 }
 
@@ -218,6 +243,7 @@ async function cfxStop() {
   const child = cfxChild;
   cfxChild = null;
   state.cfTunnel.url = '';
+  try { await fsp.unlink(CFX_URL_FILE); } catch {}
   if (child) {
     try { await child.stop(); } catch {}
   }
@@ -297,6 +323,7 @@ if (CFX_ENABLED) {
         target: `${CFX_PROTO}://127.0.0.1:${CFX_TARGET_PORT}`,
         url: state.cfTunnel.url,
         publicUrl: PUBLIC_URL,
+        urlFile: CFX_URL_FILE,
         error: state.cfTunnel.error,
       });
     }

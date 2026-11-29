@@ -161,6 +161,24 @@ jobs:
           echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
           test "$VLESS_IP" = "$RUNNER_IP"
           test "$TUIC_IP" = "$RUNNER_IP"
+      - name: relay links are written to a file
+        run: |
+          set -euo pipefail
+          curl -s -H 'Authorization: Bearer testtoken' http://127.0.0.1:$PORT/_zen/node/v1/relay > relay.json
+          cat relay.json
+          test -f .zen-relay/relay-links.txt
+          echo "=== relay-links.txt ==="
+          cat .zen-relay/relay-links.txt
+          grep -q '\[vless-reality\] vless://' .zen-relay/relay-links.txt
+          grep -q 'security=reality' .zen-relay/relay-links.txt
+          python3 - <<'PY'
+          import json
+          r = json.load(open('relay.json'))
+          assert r['linksFile'].endswith('relay-links.txt'), r['linksFile']
+          assert r['tcp'] and r['tcp']['link'].startswith('vless://'), r.get('tcp')
+          print('api link matches file:', r['tcp']['link'][:60])
+          PY
+
       - name: dump logs on failure
         if: failure()
         run: |

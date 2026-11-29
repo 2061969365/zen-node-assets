@@ -207,6 +207,7 @@ async function cfStart() {
     state.cf.error = '';
     cfFailStreak = 0;
     log('cloudflared ready:', state.cf.url);
+    await cfWriteLinkFile();
   } catch (e) {
     cfFailStreak++;
     state.cf.error = e.message;
@@ -239,6 +240,35 @@ function cfLink() {
   return `vless://${cfUuid}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=${encodeURIComponent(CF_WS_PATH)}&host=${host}#${encodeURIComponent('vpngate-cf')}`;
 }
 
+// The vless link used to live only in the /cf response. Write it where it can
+// actually be found, and log it once so a fresh deploy shows it immediately.
+const CF_LINK_FILE = path.join(LOG_DIR, 'cf-link.txt');
+
+async function cfWriteLinkFile() {
+  try {
+    const lines = [
+      `# generated ${new Date().toISOString()}`,
+      `# template ${TEMPLATE} version ${VERSION}`,
+      `# mode ${CF_QUICK ? 'quick' : 'named'}`,
+      `url=${state.cf.url || ''}`,
+      `uuid=${cfUuid || ''}`,
+      `ws_path=${CF_WS_PATH}`,
+      `healthz=${state.cf.url || ''}/healthz`,
+      '',
+    ];
+    const link = cfLink();
+    lines.push(link ? `[vless-ws] ${link}` : '[vless-ws] not ready');
+    if (state.cf.error) lines.push(`[note] ${state.cf.error}`);
+    lines.push('');
+    const body = lines.join('\n');
+    await fsp.writeFile(CF_LINK_FILE, body, { mode: 0o600 });
+    if (link) log(`[vless-ws] ${link}`);
+    log(`cf link written to ${CF_LINK_FILE}`);
+  } catch (e) {
+    log('cf link persist failed:', e.message);
+  }
+}
+
 async function cfApi(req, res, p) {
   if (req.method === 'GET' && p === '/cf') {
     if (!cfUuid) {
@@ -250,18 +280,21 @@ async function cfApi(req, res, p) {
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
+      linkFile: CF_LINK_FILE,
       error: state.cf.error,
     });
   }
   if (req.method === 'POST' && p === '/cf/restart') {
     await cfStop();
     await cfStart();
+    await cfWriteLinkFile();
     return json(res, 200, {
       enabled: CF_ENABLED,
       mode: CF_QUICK ? 'quick' : 'named',
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
+      linkFile: CF_LINK_FILE,
       error: state.cf.error,
     });
   }
