@@ -143,18 +143,26 @@ jobs:
           test "$code" = "202"
           python3 -c "import json;r=json.load(open('restart.json'));assert r['starting'] is True,r;print('accepted, previous url:',r.get('previousUrl'))"
 
-          # The restarted tunnel must publish a freshly routed url.
+          # The restarted tunnel must publish a DIFFERENT, routed url. Polling
+          # for "a url" is not enough: right after the 202 the old url is still
+          # published, so that check would pass without the restart happening.
+          OLD=$(python3 -c "import json;print(json.load(open('restart.json'))['previousUrl'])")
+          echo "old url: $OLD"
+          NEW=""
           for i in $(seq 1 120); do
             curl -s -m 3 -H 'Authorization: Bearer testtoken' \
               http://127.0.0.1:18080/_zen/node/v1/tunnel > tunnel2.json || true
-            if python3 -c "import json,sys;r=json.load(open('tunnel2.json'));sys.exit(0 if r.get('url') else 1)" 2>/dev/null; then break; fi
+            NEW=$(python3 -c "import json;print(json.load(open('tunnel2.json')).get('url') or '')" 2>/dev/null || echo '')
+            if [ -n "$NEW" ] && [ "$NEW" != "$OLD" ]; then break; fi
+            NEW=""
             sleep 3
           done
           cat tunnel2.json
-          URL2=$(python3 -c "import json;print(json.load(open('tunnel2.json'))['url'])")
-          echo "new url: $URL2"
+          test -n "$NEW"
+          test "$NEW" != "$OLD"
+          echo "new url: $NEW"
           for i in $(seq 1 30); do
-            code=$(curl -s --noproxy '*' -o /tmp/h2 -w '%{http_code}' -m 15 "$URL2/healthz" || true)
+            code=$(curl -s --noproxy '*' -o /tmp/h2 -w '%{http_code}' -m 15 "$NEW/healthz" || true)
             [ "$code" = "200" ] && break
             sleep 4
           done
