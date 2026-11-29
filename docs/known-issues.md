@@ -131,6 +131,22 @@ IPv6 是每个 WARP 账号独立的 `/128`，通常是干净额度。两者都�
 独立通道。早先那次 12/12 对 0/12 的结论（"IPv6 是唯一变量"）只在那个已被用爆的 IPv4 上成立；
 换一个干净的 IPv4，强制 v4 也能 8/8 成功。
 
+## 9. 官方 sing-box 二进制在精简主机上 `ENOENT`
+
+**现象**：`sing-box error: spawn /app/.zen/assets/sing-box ENOENT`，文件明明已下载、
+checksum 也对；同机 `zen-direct` 起得来，唯独 sing-box 起不来。
+
+**根因**：上游 `sing-box-<ver>-linux-amd64.tar.gz` 是 **glibc 动态链接**（`PT_INTERP
+=/lib64/ld-linux-x86-64.so.2`，为附带的 `libcronet.so` 用 CGO 构建）。精简容器（如
+ACLClouds 这类无 glibc loader 的沙箱）对缺 loader 的 ELF 恰好报 `ENOENT` 而不是
+`EACCES`；GitHub Actions runner 和 fi15 都带 glibc，所以 CI 全绿、换台主机就炸。
+`zen-direct` / `wgcf` / `wireproxy` / `cloudflared` / `curl` 都是静态二进制，不受影响。
+
+**修复**：Release 里的 `sing-box` 换成上游 **`-linux-amd64-musl` 变体（完全静态，
+无 PT_INTERP）**，功能集一致（openvpn-client / wireguard / tuic / reality 都在）。
+`sha256sums.txt` 同步更新 —— 旧节点启动时 checksum 不匹配会自动重下，**不需要换
+index.js**。CI 增加了静态二进制回归检查（任何带 PT_INTERP 的 ELF 都会 fail）。
+
 ## 版本对照
 
 | 版本 | 内容 |
@@ -147,6 +163,9 @@ IPv6 是每个 WARP 账号独立的 `/128`，通常是干净额度。两者都�
 | `2026.11.27.14` | warp/vpngate 也上报 `egress.ip6`；新增 `mem-compare` / `ipv6-isolate` CI |
 | `2026.11.27.15` | `WARP_FORCE_IPV4=1`（去掉 v6 Address/`::/0`，DNS `ipv4_only`） |
 | `2026.11.27.16` | **修 wireproxy IPv6**：`Address` 合并成一行，netstack 拿到 v4+v6 |
+| `2026.11.28.1` | 新模板 `vpngate-relay`（TUIC + VLESS Reality）/ `vpngate-cf`（CF Tunnel + WS） |
+| `2026.11.28.4` | relay/cf：静态 curl 自供给、纯 Node TUIC 证书（去 openssl）、泄漏防护、逐入站降级 |
+| `2026.11.29.1` | vpngate 同样获得 curl 自供给；Release `sing-box` 换 **musl 静态版**（见第 9 节） |
 
 ## 运维建议
 

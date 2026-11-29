@@ -202,7 +202,7 @@ After a successful rotate the gateway restarts and the `up429` baseline resets. 
 Release `v2026.11.27` contains:
 
 - `zen-direct` (linux-amd64)
-- `sing-box` (v1.14.4 linux-amd64)
+- `sing-box` (v1.14.4 linux-amd64, **musl static build** — the upstream plain `linux-amd64` tarball is glibc-dynamic and fails with `ENOENT` on hosts without `/lib64/ld-linux-x86-64.so.2`)
 - `wireproxy` (v1.1.3 linux-amd64)
 - `wgcf` (linux-amd64)
 - `vpngate_to_singbox.py`

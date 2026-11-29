@@ -45,6 +45,37 @@ jobs:
           done
           cd /tmp/assets
           sha256sum -c --ignore-missing sha256sums.txt
+      - name: static binary check
+        run: |
+          python3 - <<'PY'
+          import glob, os, struct
+          def interp(p):
+              d = open(p, 'rb').read(4096)
+              if d[:4] != b'\x7fELF':
+                  return None
+              e_phoff = struct.unpack_from('<Q', d, 32)[0]
+              e_phentsize = struct.unpack_from('<H', d, 54)[0]
+              e_phnum = struct.unpack_from('<H', d, 56)[0]
+              f = open(p, 'rb'); f.seek(e_phoff); ph = f.read(e_phentsize * e_phnum)
+              for i in range(e_phnum):
+                  off = i * e_phentsize
+                  if struct.unpack_from('<I', ph, off)[0] == 3:
+                      po = struct.unpack_from('<Q', ph, off + 8)[0]
+                      sz = struct.unpack_from('<Q', ph, off + 32)[0]
+                      f.seek(po)
+                      return f.read(sz).rstrip(b'\x00').decode()
+              return None
+          bad = []
+          for p in glob.glob('/tmp/assets/*') + ['/tmp/sing-box']:
+              if not os.path.isfile(p):
+                  continue
+              it = interp(p)
+              if it:
+                  bad.append(f'{p} -> {it}')
+          print('checked:', ', '.join(sorted(os.path.basename(p) for p in glob.glob('/tmp/assets/*'))) or '(none)')
+          assert not bad, 'dynamic binaries shipped: ' + '; '.join(bad)
+          print('all shipped binaries static')
+          PY
 
       - name: smoke
         env:
