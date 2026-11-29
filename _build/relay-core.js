@@ -1,5 +1,8 @@
 'use strict';
 
+// Standalone/inline dual-use: when inlined into index.js the core's `crypto`
+// binding exists, but as a standalone module we need our own reference.
+const _relayCrypto = typeof require === 'function' ? require('crypto') : globalThis.crypto;
 // Relay support for the vpngate templates: TUIC + VLESS Reality inbounds on the
 // existing sing-box instance. This file is inlined into the generated index.js,
 // so it must not declare any binding that core.js already declares.
@@ -70,6 +73,93 @@ function relayInject(cfg, o) {
   rules.unshift({ inbound: added, ip_is_private: true, action: 'reject' });
   cfg.route.rules = rules;
   return cfg;
+}
+
+// ---- minimal DER/X.509 self-signed cert generation (no openssl needed) ----
+
+function derLen(n) {
+  if (n < 0x80) return Buffer.from([n]);
+  const bytes = [];
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derTlv(tag, content) {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+
+function derSeq(...parts) {
+  return derTlv(0x30, Buffer.concat(parts));
+}
+
+function derSet(...parts) {
+  return derTlv(0x31, Buffer.concat(parts));
+}
+
+function derIntFromBuf(buf) {
+  let b = Buffer.from(buf);
+  while (b.length > 1 && b[0] === 0) b = b.subarray(1);
+  if (b[0] & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
+  return derTlv(0x02, b);
+}
+
+function derOid(str) {
+  const parts = str.split('.').map(Number);
+  const out = [40 * parts[0] + parts[1]];
+  for (const p of parts.slice(2)) {
+    const septets = [];
+    let v = p;
+    do {
+      septets.unshift(v & 0x7f);
+      v >>= 7;
+    } while (v > 0);
+    for (let i = 0; i < septets.length - 1; i++) septets[i] |= 0x80;
+    out.push(...septets);
+  }
+  return derTlv(0x06, Buffer.from(out));
+}
+
+function derTime(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  const s = `${p(d.getUTCFullYear() % 100)}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`;
+  return derTlv(0x17, Buffer.from(s, 'ascii')); // UTCTime, valid through 2049
+}
+
+function derStr(tag, s) {
+  return derTlv(tag, Buffer.from(s, 'utf8'));
+}
+
+function genSelfSignedCert(sni) {
+  const { publicKey, privateKey } = _relayCrypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = publicKey.export({ format: 'der', type: 'spki' });
+  const sigAlg = derSeq(derOid('1.2.840.10045.4.3.2')); // ecdsa-with-SHA256
+  const name = derSeq(derSet(derSeq(derOid('2.5.4.3'), derStr(0x0c, sni)))); // CN
+  const now = Date.now();
+  const validity = derSeq(derTime(new Date(now - 3600000)), derTime(new Date(now + 10 * 365 * 86400000)));
+  const exts = [
+    derSeq(derOid('2.5.29.19'), derTlv(0x01, Buffer.from([0xff])), derTlv(0x04, derSeq())), // basicConstraints CA:false
+    derSeq(derOid('2.5.29.17'), derTlv(0x04, derSeq(derTlv(0x82, Buffer.from(sni))))), // SAN dNSName
+  ];
+  const tbs = derSeq(
+    derTlv(0xa0, Buffer.from([0x02, 0x01, 0x02])), // [0] EXPLICIT v3
+    derIntFromBuf(_relayCrypto.randomBytes(16)),
+    sigAlg,
+    name,
+    validity,
+    name,
+    Buffer.from(spki),
+    derTlv(0xa3, derSeq(...exts)), // [3] EXPLICIT extensions
+  );
+  const sig = _relayCrypto.sign('sha256', tbs, { key: privateKey, dsaEncoding: 'der' });
+  const cert = derSeq(tbs, sigAlg, derTlv(0x03, Buffer.concat([Buffer.from([0x00]), sig])));
+  const b64 = cert.toString('base64').replace(/(.{64})/g, '$1\n');
+  return {
+    certPem: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+    keyPem: privateKey.export({ format: 'pem', type: 'pkcs8' }),
+  };
 }
 
 function createRelay(ctx) {
@@ -172,12 +262,16 @@ function createRelay(ctx) {
     const p = certPaths();
     if (p.cert !== certPath) return true;
     if (fs.existsSync(p.cert) && fs.existsSync(p.key)) return true;
-    const code = await runCommand('openssl', [
-      'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-      '-nodes', '-keyout', p.key, '-out', p.cert, '-days', '3650',
-      '-subj', `/CN=${tuicSni}`, '-addext', `subjectAltName=DNS:${tuicSni}`,
-    ], { logFile: path.join(LOG_DIR, 'relay-cert.log'), timeoutMs: 20000 });
-    return code === 0 && fs.existsSync(p.cert) && fs.existsSync(p.key);
+    try {
+      const { certPem, keyPem } = genSelfSignedCert(tuicSni);
+      await fsp.mkdir(path.dirname(certPath), { recursive: true });
+      await atomicWrite(p.cert, certPem);
+      await atomicWrite(p.key, keyPem);
+      return true;
+    } catch (e) {
+      log('tuic cert generation failed:', e.message);
+      return false;
+    }
   }
 
   function canBindTcp(port) {
@@ -201,8 +295,9 @@ function createRelay(ctx) {
 
   async function probeTools() {
     if (state.tools) return state.tools;
+    if (typeof ensureCurlBin === 'function') await ensureCurlBin(); // self-provision on hosts without curl
     const tools = {};
-    for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']], ['openssl', ['version']]]) {
+    for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']]]) {
       tools[name] = (await runCommand(name, args, {
         logFile: path.join(LOG_DIR, 'relay-tools.log'),
         timeoutMs: 8000,
@@ -242,7 +337,7 @@ function createRelay(ctx) {
         if ([PORT, ZEN_PORT, EGRESS_PORT].includes(udpPort)) {
           notes.push(`RELAY_UDP_PORT ${udpPort} conflicts with a reserved port`);
         } else if (!(await ensureCert())) {
-          notes.push('openssl unavailable or cert generation failed; TUIC disabled');
+          notes.push('tuic cert generation failed; TUIC disabled');
         } else if (firstStart && !(await canBindUdp(udpPort))) {
           notes.push(`udp port ${udpPort} is busy`);
         } else {
@@ -344,7 +439,7 @@ function createRelay(ctx) {
   };
 }
 
-if (typeof module !== 'undefined') module.exports = { createRelay, relayInject, relayBuildInbounds };
+if (typeof module !== 'undefined') module.exports = { createRelay, relayInject, relayBuildInbounds, genSelfSignedCert };
 
 if (typeof process !== 'undefined' && Array.isArray(process.argv)
     && process.argv.includes('--relay-selftest')
@@ -352,18 +447,13 @@ if (typeof process !== 'undefined' && Array.isArray(process.argv)
   const fs2 = require('fs');
   const path2 = require('path');
   const os = require('os');
-  const cp = require('child_process');
   const crypto2 = require('crypto');
   const dir = fs2.mkdtempSync(path2.join(os.tmpdir(), 'relay-selftest-'));
   const cert = path2.join(dir, 'cert.pem');
   const key = path2.join(dir, 'key.pem');
-  let haveCert = false;
-  try {
-    cp.execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=www.microsoft.com']);
-    haveCert = true;
-  } catch {
-    console.error('openssl unavailable; selftest emits the VLESS inbound only');
-  }
+  const sc = genSelfSignedCert('www.microsoft.com');
+  fs2.writeFileSync(cert, sc.certPem);
+  fs2.writeFileSync(key, sc.keyPem);
   const kp = crypto2.generateKeyPairSync('x25519');
   const cfg = {
     log: { level: 'info' },
@@ -373,7 +463,7 @@ if (typeof process !== 'undefined' && Array.isArray(process.argv)
   };
   relayInject(cfg, {
     tcpPort: 23456,
-    udpPort: haveCert ? 23457 : 0,
+    udpPort: 23457,
     sni: 'www.microsoft.com',
     tuicSni: 'www.microsoft.com',
     uuid: '11111111-1111-4111-8111-111111111111',

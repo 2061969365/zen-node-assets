@@ -34,6 +34,7 @@ if (relay.enabled) {
   const _relayBootstrapEgress = bootstrapEgress;
   bootstrapEgress = async function () {
     try {
+      await ensureCurlBin(); // hosts without curl get a static one before preflight
       return await _relayBootstrapEgress();
     } catch (e) {
       state.relay.error = `vpngate bootstrap failed: ${e.message}`;

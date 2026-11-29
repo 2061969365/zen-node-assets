@@ -56,7 +56,7 @@ vless://<uuid>@<host>:443?encryption=none&security=tls&sni=<host>&type=ws&path=%
 - 只有 WS，没有 Reality/TUIC。
 - 出口仍是当前 VPNGate 节点。
 - **泄漏防护**：只有 sing-box 在运行时才会起隧道；VPNGate 出口启动失败时隧道不启动，宁可断线也不经宿主机真实 IP 转发。`/cf` 的 `error` 和 `/status` 的 `cf` 会写明原因。
-- **部署预检**：启动时探测 `python3` / `curl`，结果在 `/status` 的 `tools`。
+- **部署预检**：启动时探测 `python3` / `curl`，结果在 `/status` 的 `tools`；缺 `curl` 会自动从 Release 拉静态 curl 并加进 PATH。
 
 ## CI
 

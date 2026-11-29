@@ -14,16 +14,16 @@ const targets = [
     nodeId: 'vpngate-relay-1',
     fallback: 'true',
     block: 'vpngate.block.js',
-    extras: ['relay-core.js', 'relay.block.js'],
-    version: '2026.11.28.3',
+    extras: ['curlfix.js', 'relay-core.js', 'relay.block.js'],
+    version: '2026.11.28.4',
   },
   {
     template: 'vpngate-cf',
     nodeId: 'vpngate-cf-1',
     fallback: 'true',
     block: 'vpngate.block.js',
-    extras: ['cf.block.js'],
-    version: '2026.11.28.3',
+    extras: ['curlfix.js', 'cf.block.js'],
+    version: '2026.11.28.4',
   },
 ];
 

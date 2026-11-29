@@ -33,7 +33,7 @@ v2rayN --TUIC/UDP 或 VLESS+Reality/TCP--> 节点公网端口
 
 ## 凭据
 
-首次启动生成 `.zen/relay.json`（0600），包含 UUID、TUIC 密码、Reality 私钥/公钥、shortId。Reality 密钥优先用 `sing-box generate reality-keypair`，失败回退 Node `x25519`；TUIC 证书用 `openssl` 自签（缺 openssl 时自动关闭 TUIC）。
+首次启动生成 `.zen/relay.json`（0600），包含 UUID、TUIC 密码、Reality 私钥/公钥、shortId。Reality 密钥优先用 `sing-box generate reality-keypair`，失败回退 Node `x25519`；TUIC 证书由纯 Node 内置 X.509 生成自签（**不需要 openssl**），也可用 `RELAY_TUIC_CERT` / `RELAY_TUIC_KEY` 指定自己的证书。
 
 `GET /_zen/node/v1/relay`（Bearer）返回连接参数和两条 `vless://` / `tuic://` 链接；`POST /_zen/node/v1/relay/rotate` 重新生成凭据并重启 sing-box。`/status` 里有 `relay:{enabled,tcpPort,udpPort,error}`。
 
@@ -55,7 +55,7 @@ VLESS Reality 不受影响：`pbk` / `sid` / `sni` 是标准参数，sing-box �
 - 中继只暴露 VPNGate 出口，不提供直连出口。
 - 入站拒绝私网/回环目标（`ip_is_private`），避免借中继打节点本机。
 - **泄漏防护**：如果 VPNGate 出口启动失败（CSV 拉不到、节点全挂），中继入站不会起来，宁可断也不用宿主机真实 IP 转发；`/relay` 的 `error` 和 `/status` 的 `relay.egressFallback` 会写明原因。网关 `/v1` 自身的直连回落（`ALLOW_DIRECT_FALLBACK`）不受影响。
-- **部署预检**：启动时探测 `python3` / `curl` / `openssl` 是否存在，结果在 `/status` 的 `relay.tools`，缺什么一眼可见。
+- **部署预检**：启动时探测 `python3` / `curl`，结果在 `/status` 的 `relay.tools`；宿主缺 `curl` 时自动从 Release 拉静态 curl 并加进 PATH，缺 `python3` 会在 `error` 里写明。
 
 ## CI
 

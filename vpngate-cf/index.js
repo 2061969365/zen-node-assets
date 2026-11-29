@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.11.28.3';
+const VERSION = '2026.11.28.4';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1694,6 +1694,38 @@ async function rotateEgress(reason) {
 
 'use strict';
 
+// ---- curl provisioning for hosts without curl -----------------------------
+// The vpngate selection script shells out to `curl`. On minimal hosts (no
+// curl in PATH) we fetch the static curl binary from the release and prepend
+// its directory to PATH so every child (python probe script included) finds
+// it. No-op when a working curl already exists.
+
+let curlFixPromise = null;
+
+function ensureCurlBin() {
+  if (!curlFixPromise) {
+    curlFixPromise = (async () => {
+      const logFile = path.join(LOG_DIR, 'curl-fix.log');
+      const probe = () => runCommand('curl', ['--version'], { logFile, timeoutMs: 8000 });
+      if (String(env.CURL_FIX_FORCE || '') !== '1' && (await probe()) === 0) return true;
+      log('curl missing; provisioning static curl from release');
+      try {
+        await ensureAsset('curl', `${ASSETS_BASE_URL}/curl`, true);
+      } catch (e) {
+        log('curl auto-provision failed:', e.message);
+        return false;
+      }
+      process.env.PATH = `${ASSET_DIR}${path.delimiter}${process.env.PATH || ''}`;
+      const ok = (await probe()) === 0;
+      log(`curl auto-provision ${ok ? 'ok' : 'still broken'}`);
+      return ok;
+    })();
+  }
+  return curlFixPromise;
+}
+
+'use strict';
+
 // Crash-safety net: an escaped rejection must not take the whole node down
 // (panel restarts cost minutes). Log and keep serving.
 process.on('unhandledRejection', (err) => {
@@ -1728,6 +1760,7 @@ let cfLastAttempt = 0;
 
 // Deployment preflight: surface missing tools in /status before anything else.
 (async () => {
+  await ensureCurlBin(); // self-provision on hosts without curl
   const tools = {};
   for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']]]) {
     tools[name] = (await runCommand(name, args, {
@@ -1939,6 +1972,7 @@ if (CF_ENABLED) {
   const _cfBootstrapEgress = bootstrapEgress;
   bootstrapEgress = async function () {
     try {
+      await ensureCurlBin(); // hosts without curl get a static one before preflight
       return await _cfBootstrapEgress();
     } catch (e) {
       state.cf.error = `vpngate bootstrap failed: ${e.message}`;

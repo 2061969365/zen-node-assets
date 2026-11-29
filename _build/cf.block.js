@@ -34,6 +34,7 @@ let cfLastAttempt = 0;
 
 // Deployment preflight: surface missing tools in /status before anything else.
 (async () => {
+  await ensureCurlBin(); // self-provision on hosts without curl
   const tools = {};
   for (const [name, args] of [['python3', ['--version']], ['curl', ['--version']]]) {
     tools[name] = (await runCommand(name, args, {
@@ -245,6 +246,7 @@ if (CF_ENABLED) {
   const _cfBootstrapEgress = bootstrapEgress;
   bootstrapEgress = async function () {
     try {
+      await ensureCurlBin(); // hosts without curl get a static one before preflight
       return await _cfBootstrapEgress();
     } catch (e) {
       state.cf.error = `vpngate bootstrap failed: ${e.message}`;

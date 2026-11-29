@@ -8,6 +8,7 @@ on:
       - '_build/relay-core.js'
       - '_build/relay.block.js'
       - '_build/build.js'
+      - '_build/curlfix.js'
       - '_build/core.js'
       - 'sha256sums.txt'
       - '.github/workflows/relay.yml'
@@ -33,6 +34,11 @@ jobs:
           chmod +x /tmp/sing-box
           node _build/relay-core.js --relay-selftest /tmp/relay-sb.json
           /tmp/sing-box check -c /tmp/relay-sb.json
+      - name: bundled curl smoke
+        run: |
+          curl -fsSL -o /tmp/curl-asset "$ASSETS_BASE_URL/curl"
+          chmod +x /tmp/curl-asset
+          /tmp/curl-asset --version
       - name: assert inbounds
         run: |
           python3 - <<'PY'
@@ -142,6 +148,7 @@ jobs:
           node-version: 24
       - name: start node (VPNGate egress)
         env:
+          CURL_FIX_FORCE: '1'
           RELAY_TCP_PORT: '23456'
           RELAY_UDP_PORT: '23457'
           RELAY_HOST: 127.0.0.1
