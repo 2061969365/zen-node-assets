@@ -26,6 +26,12 @@ jobs:
             assets: "zen-direct sing-box wgcf sha256sums.txt"
           - template: warp-wireproxy
             assets: "zen-direct wireproxy wgcf sha256sums.txt"
+          - template: warp-tunnel
+            assets: "zen-direct sing-box wgcf cloudflared sha256sums.txt"
+          - template: vpngate-tunnel
+            assets: "zen-direct sing-box vpngate_to_singbox.py probe_and_select_vpngate.py cloudflared sha256sums.txt"
+          - template: warp-wireproxy-tunnel
+            assets: "zen-direct wireproxy wgcf cloudflared sha256sums.txt"
     steps:
       - uses: actions/checkout@v4
 
@@ -85,6 +91,7 @@ jobs:
           NODE_TOKEN: test
           EGRESS_MODE: direct
           LOG_DIR: .zen-${{ matrix.template }}
+          CF_DISABLE: "1"
         run: |
           set -euo pipefail
           node "${{ matrix.template }}/index.js" > /tmp/node-${{ matrix.template }}.log 2>&1 &

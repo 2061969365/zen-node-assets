@@ -118,7 +118,7 @@ function resolvePublicUrl() {
   if (env.ZEABUR_WEB_URL) return clean(env.ZEABUR_WEB_URL);
   return '';
 }
-const PUBLIC_URL = resolvePublicUrl();
+let PUBLIC_URL = resolvePublicUrl();
 
 const LOG_FILE = path.join(LOG_DIR, 'node.log');
 const ring = [];

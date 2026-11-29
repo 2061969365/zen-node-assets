@@ -1,0 +1,194 @@
+name: tunnel
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'warp-tunnel/**'
+      - 'warp-wireproxy-tunnel/**'
+      - 'vpngate-tunnel/**'
+      - '_build/cftunnel.js'
+      - '_build/build-tunnel.js'
+      - '_build/build.js'
+      - '_build/core-wireproxy.js'
+      - '_build/core.js'
+      - '.github/workflows/tunnel.yml'
+
+concurrency:
+  group: tunnel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: start node (quick tunnel exposing its own PORT)
+        env:
+          CF_QUICK: '1'
+          EGRESS_MODE: direct
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-tunnel
+          CF_PROBE_SEC: '150'
+        run: |
+          set -euo pipefail
+          nohup node warp-wireproxy-tunnel/index.js > node.out 2>&1 &
+          echo $! > node.pid
+          sleep 2
+          cat node.out || true
+
+      - name: wait for tunnel url
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 180); do
+            curl -s -m 3 -H 'Authorization: Bearer testtoken' \
+              http://127.0.0.1:18080/_zen/node/v1/tunnel > tunnel.json || true
+            if grep -q 'trycloudflare.com' tunnel.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          cat tunnel.json
+          python3 - <<'PY'
+          import json, sys
+          r = json.load(open('tunnel.json'))
+          assert r['enabled'] is True, r
+          assert r['mode'] == 'quick', r
+          assert 'trycloudflare.com' in r['url'], r
+          assert r['target'].endswith(':18080'), r
+          print('tunnel url:', r['url'], '->', r['target'])
+          open('tunnel_url.txt', 'w').write(r['url'])
+          PY
+
+      - name: public reachability (the whole point)
+        run: |
+          set -euo pipefail
+          URL=$(cat tunnel_url.txt)
+          echo "public url: $URL"
+
+          # The node's own liveness endpoint must answer through the tunnel.
+          code=""
+          for i in $(seq 1 30); do
+            code=$(curl -s --noproxy '*' -o /tmp/pub-healthz -w '%{http_code}' -m 15 "$URL/healthz" || true)
+            [ "$code" = "200" ] && break
+            sleep 4
+          done
+          echo "healthz status=$code body=$(cat /tmp/pub-healthz 2>/dev/null)"
+          test "$code" = "200"
+          grep -q '"ok": *true' /tmp/pub-healthz
+
+          # The management API must work through the tunnel with the bearer token.
+          code=$(curl -s --noproxy '*' -o /tmp/pub-status -w '%{http_code}' -m 20 \
+            -H 'Authorization: Bearer testtoken' "$URL/_zen/node/v1/status" || true)
+          echo "status code=$code"
+          test "$code" = "200"
+          python3 - <<'PY'
+          import json
+          d = json.load(open('/tmp/pub-status'))
+          assert d['templateType'] == 'warp-wireproxy-tunnel', d.get('templateType')
+          print('status through tunnel:', d['templateType'], d['version'], 'publicUrl=', d.get('publicUrl'))
+          assert 'trycloudflare.com' in (d.get('publicUrl') or ''), d.get('publicUrl')
+          PY
+
+          # And the token is still enforced: no bearer must not be 200.
+          code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -m 20 \
+            "$URL/_zen/node/v1/status" || true)
+          echo "unauthenticated status code=$code"
+          test "$code" = "401"
+
+      - name: manifest advertises the tunnel
+        run: |
+          set -euo pipefail
+          URL=$(cat tunnel_url.txt)
+          curl -s --noproxy '*' -m 20 -H 'Authorization: Bearer testtoken' \
+            "$URL/_zen/node/v1/manifest" -o manifest.json
+          cat manifest.json
+          python3 - <<'PY'
+          import json
+          m = json.load(open('manifest.json'))
+          assert 'tunnel' in m['capabilities'], m['capabilities']
+          assert 'trycloudflare.com' in m['publicUrl'], m['publicUrl']
+          print('manifest ok:', m['publicUrl'])
+          PY
+
+      - name: restart via API
+        run: |
+          set -euo pipefail
+          URL=$(cat tunnel_url.txt)
+          curl -s --noproxy '*' -m 20 -X POST -H 'Authorization: Bearer testtoken' \
+            "$URL/_zen/node/v1/tunnel/restart" -o restart.json
+          cat restart.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open('restart.json'))
+          assert 'trycloudflare.com' in (r.get('url') or ''), r
+          print('restart ok:', r['url'])
+          PY
+
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          echo "=== node.out ==="; tail -120 node.out || true
+          echo "=== node.log ==="; tail -60 .zen-tunnel/node.log || true
+          echo "=== cloudflared ==="; tail -80 .zen-tunnel/cloudflared-node.log || true
+          echo "=== tunnel.json ==="; cat tunnel.json || true
+
+  e2e-warp-tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: start node (warp core + quick tunnel)
+        env:
+          CF_QUICK: '1'
+          PORT: '18080'
+          ZEN_PORT: '18081'
+          EGRESS_PORT: '18082'
+          NODE_TOKEN: testtoken
+          LOG_DIR: .zen-tunnel
+          BOOT_PROBE_TRIES: '3'
+        run: |
+          set -euo pipefail
+          nohup node warp-tunnel/index.js > node.out 2>&1 &
+          echo $! > node.pid
+          sleep 2
+          cat node.out || true
+
+      - name: tunnel must come up even while WARP bootstraps
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 180); do
+            curl -s -m 3 -H 'Authorization: Bearer testtoken' \
+              http://127.0.0.1:18080/_zen/node/v1/tunnel > tunnel.json || true
+            if grep -q 'trycloudflare.com' tunnel.json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          cat tunnel.json
+          URL=$(python3 -c "import json;print(json.load(open('tunnel.json'))['url'])")
+          echo "public url: $URL"
+          code=""
+          for i in $(seq 1 30); do
+            code=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' -m 15 "$URL/healthz" || true)
+            [ "$code" = "200" ] && break
+            sleep 4
+          done
+          echo "healthz through tunnel: $code"
+          test "$code" = "200"
+
+      - name: dump logs on failure
+        if: failure()
+        run: |
+          tail -100 node.out || true
+          tail -60 .zen-tunnel/node.log || true
+          tail -60 .zen-tunnel/cloudflared-node.log || true

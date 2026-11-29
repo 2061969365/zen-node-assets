@@ -25,6 +25,10 @@ const targets = [
     extras: ['curlfix.js', 'cf.block.js'],
     version: '2026.11.30.1',
   },
+  // Node-side tunnel templates: expose the node's OWN port through cloudflared.
+  // For hosts that hand out an internal PORT only (no reachable inbound port).
+  { template: 'warp-tunnel', nodeId: 'warp-tunnel-1', fallback: 'false', block: 'warp.block.js', extras: ['cftunnel.js'], version: '2026.11.30.2' },
+  { template: 'vpngate-tunnel', nodeId: 'vpngate-tunnel-1', fallback: 'true', block: 'vpngate.block.js', extras: ['curlfix.js', 'cftunnel.js'], version: '2026.11.30.2' },
 ];
 
 for (const t of targets) {
