@@ -64,3 +64,25 @@ vless://<uuid>@<host>:443?encryption=none&security=tls&sni=<host>&type=ws&path=%
 
 1. `e2e-quick`：快速隧道 + `RELAY_TEST_EGRESS=direct`，客户端从 runner 经 Cloudflare 边缘连回，断言 200 且出口 IP = runner IP。
 2. `e2e-vpngate`：真实 VPNGate 出口，断言出口 IP ≠ runner IP。
+
+## 单隧道双节点（VPNGate + 宿主直连）
+
+`CF_DIRECT_PATH`（默认 `/direct`）会在同一个 sing-box 里再开一个 WS 入站
+`cf-ws-direct`，用 `route.rules` 钉死在 `direct` outbound 上。cloudflared 仍然只有
+**一条**隧道、一个 origin。
+
+```
+cloudflared ──> 127.0.0.1:CF_DEMUX_PORT（本地分流）
+                      ├─ /ws       -> cf-ws        :CF_WS_PORT   → route.final（VPNGate）
+                      └─ /direct   -> cf-ws-direct :CF_SPLIT_PORT → direct（宿主 IP）
+```
+
+两个节点 UUID 相同，客户端只改 `path` 就切换出口：
+
+| 节点 | path | 出口 | 链接标签 |
+|---|---|---|---|
+| 1 | `/ws` | VPNGate | `[vless-ws]` |
+| 2 | `/direct` | 宿主自己的 IP | `[vless-ws-direct]` |
+
+默认值：`CF_SPLIT_PORT` = `CF_WS_PORT + 1`，`CF_DEMUX_PORT` = `CF_WS_PORT + 2`。
+关闭第二个节点：`CF_SPLIT_PORT=0`。
