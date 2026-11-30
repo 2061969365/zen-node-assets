@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.12.01.4
+ * Version:  2026.12.01.5
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.12.01.4';
+const VERSION = '2026.12.01.5';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2287,6 +2287,10 @@ async function writeConfigTemplate() {
       '# named tunnel with your own hostname (dashboard-managed):',
       '# CF_TUNNEL_TOKEN=eyJhIjoi...',
       '# CF_HOSTNAME=node.example.com',
+      '# second node on the SAME tunnel, egressing from this host:',
+      '# CF_DIRECT_PATH=/direct',
+      '# CF_SPLIT_PORT=18091',
+      '# CF_DEMUX_PORT=18092',
       '',
       '# --- relay (vpngate-relay) ---',
       '# Both must be ports the panel actually forwards to this container.',
@@ -2488,6 +2492,11 @@ const CF_QUICK = !env.CF_TUNNEL_TOKEN
   && String(env.CF_QUICK || '1').toLowerCase() === '1';
 const CF_WS_PORT = cfInt(env.CF_WS_PORT) || 18090;
 const CF_WS_PATH = String(env.CF_WS_PATH || '/ws');
+// Second node on the same tunnel: a distinct path served by a second sing-box
+// inbound that egresses from the host itself. 0 disables it.
+const CF_DIRECT_PATH = String(env.CF_DIRECT_PATH || '/direct');
+const CF_SPLIT_PORT = cfInt(env.CF_SPLIT_PORT) || (CF_WS_PORT + 1);
+const CF_DEMUX_PORT = cfInt(env.CF_DEMUX_PORT) || (CF_WS_PORT + 2);
 const CF_HOSTNAME = String(env.CF_HOSTNAME || '').trim();
 const cfCredFile = path.join(LOG_DIR, 'cf.json');
 
@@ -2526,7 +2535,9 @@ async function cfLoadUuid() {
 }
 
 function cfInject(cfg) {
-  cfg.inbounds = (cfg.inbounds || []).filter((i) => i.tag !== 'cf-ws');
+  const tags = ['cf-ws', 'cf-ws-direct'];
+  cfg.inbounds = (cfg.inbounds || []).filter((i) => !tags.includes(i.tag));
+  // Node 1: through the VPN egress (route.final).
   cfg.inbounds.push({
     type: 'vless',
     tag: 'cf-ws',
@@ -2535,6 +2546,32 @@ function cfInject(cfg) {
     users: [{ uuid: cfUuid }],
     transport: { type: 'ws', path: CF_WS_PATH },
   });
+  // Node 2: same UUID over the same tunnel, but pinned to the host's own IP.
+  // One tunnel is enough: the local demuxer below picks the inbound by path.
+  if (CF_SPLIT_PORT > 0) {
+    cfg.inbounds.push({
+      type: 'vless',
+      tag: 'cf-ws-direct',
+      listen: '127.0.0.1',
+      listen_port: CF_SPLIT_PORT,
+      users: [{ uuid: cfUuid }],
+      transport: { type: 'ws', path: CF_WS_DIRECT_PATH },
+    });
+    if (!(cfg.outbounds || []).some((o) => o.tag === 'direct')) {
+      cfg.outbounds = [{ type: 'direct', tag: 'direct' }, ...(cfg.outbounds || [])];
+    }
+    cfg.route = cfg.route || {};
+    const rules = (cfg.route.rules || []).filter((r) => {
+      const ib = r && r.inbound;
+      if (typeof ib === 'string') return ib !== 'cf-ws-direct';
+      if (Array.isArray(ib)) return !ib.includes('cf-ws-direct');
+      return true;
+    });
+    // Reject private destinations, then send everything else out locally.
+    rules.unshift({ inbound: ['cf-ws-direct'], ip_is_private: true, action: 'reject' });
+    rules.push({ inbound: ['cf-ws-direct'], outbound: 'direct' });
+    cfg.route.rules = rules;
+  }
   return cfg;
 }
 
@@ -2692,6 +2729,51 @@ async function cfProbeReachable(url, windowMs) {
   return false;
 }
 
+
+// ---- single-tunnel demuxer ----------------------------------------------
+// cloudflared forwards one origin. Two nodes live behind it, told apart by the
+// request path, so this listens on CF_DEMUX_PORT and pipes each upgrade to the
+// matching sing-box inbound. Only /direct is treated specially; everything else
+// keeps going to the VPN-egress inbound, so an existing link keeps working.
+
+let cfDemuxServer = null;
+
+function cfDemuxStart() {
+  if (cfDemuxServer || !CF_ENABLED || CF_SPLIT_PORT <= 0) return null;
+  const net = require('net');
+  cfDemuxServer = net.createServer((client) => {
+    client.once('data', (head) => {
+      const text = head.toString('latin1');
+      const m = text.match(/^(GET|POST) ([^ ]+) HTTP\/1\.[01]/i);
+      const path = m ? m[2].split('?')[0] : '';
+      const directPath = CF_DIRECT_PATH.replace(/\/+$/, '');
+      const toDirect = path === directPath || path.startsWith(`${directPath}/`);
+      const port = toDirect ? CF_SPLIT_PORT : CF_WS_PORT;
+      const upstream = net.connect({ host: '127.0.0.1', port }, () => {
+        upstream.write(head);
+        client.pipe(upstream);
+        upstream.pipe(client);
+      });
+      upstream.on('error', () => client.destroy());
+      client.on('error', () => upstream.destroy());
+    });
+    client.on('error', () => {});
+  });
+  cfDemuxServer.on('error', (e) => log('cf demux error:', e.message));
+  cfDemuxServer.listen(CF_DEMUX_PORT, '127.0.0.1', () => {
+    log(`cf demux listening 127.0.0.1:${CF_DEMUX_PORT} -> ws:${CF_WS_PORT}${CF_SPLIT_PORT ? ` direct(${CF_DIRECT_PATH}):${CF_SPLIT_PORT}` : ''}`);
+  });
+  return cfDemuxServer;
+}
+
+function cfDemuxStop() {
+  const srv = cfDemuxServer;
+  cfDemuxServer = null;
+  if (srv) {
+    try { srv.close(); } catch {}
+  }
+}
+
 async function cfStart() {
   if (!CF_ENABLED || cfStarting) return;
   if (cfChild && !cfChild.exited) return;
@@ -2706,9 +2788,11 @@ async function cfStart() {
   try {
     if (!cfUuid) await cfLoadUuid();
     if (!CF_QUICK && !CF_HOSTNAME) throw new Error('CF_HOSTNAME is required for a named tunnel');
+    cfDemuxStart();
     const bin = await ensureAsset('cloudflared', `${ASSETS_BASE_URL}/cloudflared`, true);
     const args = CF_QUICK
-      ? ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${CF_WS_PORT}`]
+      // One origin: the demuxer, which fans out to both sing-box inbounds.
+      ? ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${CF_DEMUX_PORT}`]
       : ['tunnel', '--no-autoupdate', 'run', '--token', String(env.CF_TUNNEL_TOKEN || '')];
     try { fs.unlinkSync(cfLogPath()); } catch {}
     cfChild = new Child('cloudflared', bin, args, {
@@ -2746,6 +2830,7 @@ async function cfStart() {
 }
 
 async function cfStop() {
+  cfDemuxStop();
   const child = cfChild;
   cfChild = null;
   if (child) {
@@ -2753,15 +2838,31 @@ async function cfStop() {
   }
 }
 
-function cfLink() {
+function cfHost() {
   if (!state.cf.url || !cfUuid) return '';
-  let host = '';
   try {
-    host = new URL(state.cf.url).hostname;
+    return new URL(state.cf.url).hostname;
   } catch {
     return '';
   }
-  return `vless://${cfUuid}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=${encodeURIComponent(CF_WS_PATH)}&host=${host}#${encodeURIComponent('vpngate-cf')}`;
+}
+
+function cfLinkFor(path, tag) {
+  const host = cfHost();
+  if (!host) return '';
+  return `vless://${cfUuid}@${host}:443?encryption=none&security=tls&sni=${host}&type=ws&path=${encodeURIComponent(path)}&host=${host}#${encodeURIComponent(tag)}`;
+}
+
+// Node 1: VPN egress.
+function cfLink() {
+  return cfLinkFor(CF_WS_PATH, 'vpngate-cf');
+}
+
+// Node 2: same tunnel and UUID, host egress. Same credentials means the client
+// switches egress by pasting the other link.
+function cfDirectLink() {
+  if (CF_SPLIT_PORT <= 0) return '';
+  return cfLinkFor(CF_DIRECT_PATH, 'vpngate-cf-direct');
 }
 
 // The vless link used to live only in the /cf response. Publish it through the
@@ -2775,6 +2876,7 @@ async function cfWriteLinkFile() {
       `ws_path=${CF_WS_PATH}`,
       `healthz=${state.cf.url || ''}/healthz`,
       link ? `[vless-ws] ${link}` : '[vless-ws] not ready',
+      cfDirectLink() ? `[vless-ws-direct] ${cfDirectLink()}` : '[vless-ws-direct] disabled',
     ];
     if (state.cf.error) lines.push(`[note] ${state.cf.error}`);
     await linksPut('cf', lines, 'cloudflared vless-ws link');
@@ -2794,6 +2896,10 @@ async function cfApi(req, res, p) {
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
+      directLink: cfDirectLink(),
+      directPath: CF_DIRECT_PATH,
+      splitPort: CF_SPLIT_PORT,
+      demuxPort: CF_DEMUX_PORT,
       linkFile: linksFileFor('cf'),
       linksDir: LINKS_DIR,
       error: state.cf.error,
@@ -2809,6 +2915,10 @@ async function cfApi(req, res, p) {
       url: state.cf.url,
       uuid: cfUuid,
       link: cfLink(),
+      directLink: cfDirectLink(),
+      directPath: CF_DIRECT_PATH,
+      splitPort: CF_SPLIT_PORT,
+      demuxPort: CF_DEMUX_PORT,
       linkFile: linksFileFor('cf'),
       linksDir: LINKS_DIR,
       error: state.cf.error,

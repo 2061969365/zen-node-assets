@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy
- * Version:  2026.12.01.4
+ * Version:  2026.12.01.5
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.12.01.4';
+const VERSION = '2026.12.01.5';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2072,6 +2072,10 @@ async function writeConfigTemplate() {
       '# named tunnel with your own hostname (dashboard-managed):',
       '# CF_TUNNEL_TOKEN=eyJhIjoi...',
       '# CF_HOSTNAME=node.example.com',
+      '# second node on the SAME tunnel, egressing from this host:',
+      '# CF_DIRECT_PATH=/direct',
+      '# CF_SPLIT_PORT=18091',
+      '# CF_DEMUX_PORT=18092',
       '',
       '# --- relay (vpngate-relay) ---',
       '# Both must be ports the panel actually forwards to this container.',
