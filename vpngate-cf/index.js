@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.12.01.6
+ * Version:  2026.12.01.7
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.12.01.6';
+const VERSION = '2026.12.01.7';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1789,12 +1789,15 @@ async function handleRollback(req, res) {
 
 const PYTHON_BIN = env.PYTHON_BIN || 'python3';
 const VPNGATE_CSV_URL = env.VPNGATE_CSV_URL || 'https://www.vpngate.net/api/iphone/';
-// Pterodactyl/KataBump containers have a low thread/process limit; keep the
-// probe pool small there. Override with VPNGATE_* when the host allows more.
-const PANEL_HOST = !!(env.SERVER_PORT || env.P_SERVER_PORT || env.KATABUMP_PORT);
-const VPNGATE_MAX_CANDIDATES = Math.max(1, Number(env.VPNGATE_MAX_CANDIDATES || (PANEL_HOST ? 10 : 35)));
-const VPNGATE_CONCURRENCY = Math.max(1, Number(env.VPNGATE_CONCURRENCY || (PANEL_HOST ? 4 : 20)));
-const VPNGATE_PHASE1_CONCURRENCY = Math.max(1, Number(env.VPNGATE_PHASE1_CONCURRENCY || (PANEL_HOST ? 12 : 50)));
+// Keep the published selector's budget. Shrinking it on panel hosts (4 workers
+// instead of 20) meant phase two almost never reached a 200 node, so every
+// reselect fell through to the "keep the first alive nodes" path and wrote
+// known-429 nodes into the pool -- the node then booted straight into 429/502.
+// Concurrency here costs processes, not the panel's own limits; override with
+// VPNGATE_* if a host really cannot take it.
+const VPNGATE_MAX_CANDIDATES = Math.max(1, Number(env.VPNGATE_MAX_CANDIDATES || 35));
+const VPNGATE_CONCURRENCY = Math.max(1, Number(env.VPNGATE_CONCURRENCY || 20));
+const VPNGATE_PHASE1_CONCURRENCY = Math.max(1, Number(env.VPNGATE_PHASE1_CONCURRENCY || 50));
 const VPNGATE_KEEP_NODES = Math.max(1, Number(env.VPNGATE_KEEP_NODES || 3));
 // Full pool refresh: re-download the CSV and re-probe every candidate, instead
 // of only walking the previously verified list. 0 disables it.
@@ -1895,7 +1898,15 @@ async function runVpngateSelect() {
     logFile: path.join(LOG_DIR, 'vpngate-select.log'),
     timeoutMs: 15 * 60 * 1000,
   });
-  if (code !== 0) throw new Error(`vpngate select exited ${code}`);
+  if (code !== 0) {
+    // The selector now refuses to emit a config when nothing passed the live
+    // 200 probe (it used to write the same nodes it had just rejected, which
+    // is where the boot-time 429 loop came from). Treat it as a retryable
+    // condition with a clear message instead of a bare exit code.
+    throw new Error(
+      `vpngate select found no live node (exit ${code}); see ${path.join(LOG_DIR, 'vpngate-select.log')}`,
+    );
+  }
   if (!fs.existsSync(outPath)) throw new Error('vpngate select produced no sb.json');
   await applyVpngateDns(outPath);
   // The selector writes next to its --output (our LOG_DIR) and mirrors to /tmp.
@@ -1919,8 +1930,27 @@ async function runVpngateSelect() {
 // verified pool costs seconds and avoids falling back to the host's real IP.
 const VPNGATE_BOOT_TRIES = Math.max(1, Number(env.VPNGATE_BOOT_TRIES || 0) || VPNGATE_KEEP_NODES);
 
+// A full select can legitimately fail: every candidate may be out of free
+// quota at that moment. Retry with a wider pool rather than booting on a node
+// the selector already rejected.
+async function runVpngateSelectWithRetry(tries) {
+  const n = Math.max(1, tries || 2);
+  let lastErr = null;
+  for (let i = 1; i <= n; i++) {
+    try {
+      await runVpngateSelect();
+      return;
+    } catch (e) {
+      lastErr = e;
+      log(`VPNGate select attempt ${i}/${n} failed: ${e.message}`);
+      if (i < n) await sleep(10000);
+    }
+  }
+  throw lastErr || new Error('vpngate select failed');
+}
+
 async function bootstrapEgress() {
-  await runVpngateSelect();
+  await runVpngateSelectWithRetry(2);
   await sleep(5000);
   let last = '';
   for (let attempt = 1; attempt <= VPNGATE_BOOT_TRIES; attempt++) {
@@ -1940,11 +1970,62 @@ async function bootstrapEgress() {
     if (!moved) {
       // Pool exhausted: re-select rather than trying the same dead node again.
       log('VPNGate pool exhausted during boot, re-selecting');
-      await runVpngateSelect();
+      await runVpngateSelectWithRetry(2);
       await sleep(3000);
     }
   }
   throw new Error(`egress check failed after ${VPNGATE_BOOT_TRIES} tries (${last})`);
+}
+
+
+// ---- 429 is a session quota, not a dead exit ---------------------------
+//
+// opencode.ai hands the free quota out per session, not per IP. Rotating the
+// VPN node on a 429 therefore burned 36 seconds re-downloading the CSV and
+// re-probing, only to come back with the same answer. Drop the stored session
+// so the gateway registers a fresh one and retry first; move the node only if
+// that keeps failing.
+const VPNGATE_429_SESSION_RETRY = Math.max(0, Number(env.VPNGATE_429_SESSION_RETRY == null ? 2 : env.VPNGATE_429_SESSION_RETRY));
+
+let vpngate429Streak = 0;
+
+function sessionFilePath() {
+  return path.join(LOG_DIR, 'shim_sessions.json');
+}
+
+async function dropGatewaySessions(reason) {
+  const p = sessionFilePath();
+  let removed = 0;
+  try {
+    const raw = await fsp.readFile(p, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object') {
+      removed = Object.keys(data).length;
+      // Keep a rolling record so a poisoned session is not silently reused
+      // after a restart; the archive is append-only and cheap.
+      try {
+        const ids = Object.values(data)
+          .map((v) => (v && v.ses) || '')
+          .filter(Boolean);
+        if (ids.length) {
+          await fsp.appendFile(
+            path.join(LOG_DIR, 'poison_archive.txt'),
+            `# window ended ${new Date().toISOString()} (${ids.length} ids) [${reason}]\n${ids.join('\n')}\n`,
+          );
+        }
+      } catch {}
+    }
+  } catch {
+    // no file: nothing to drop
+  }
+  try {
+    await fsp.writeFile(p, '{}');
+  } catch (e) {
+    log('could not clear session file:', (e && e.message) || String(e));
+    return 0;
+  }
+  log(`dropped ${removed} gateway session(s) reason=${reason}`);
+  return removed;
 }
 
 async function rotateVpngate(reason) {
@@ -1957,6 +2038,22 @@ async function rotateVpngate(reason) {
     return false;
   }
   if (!Array.isArray(nodes) || nodes.length === 0) return false;
+
+  if (reason === '429' && vpngate429Streak < VPNGATE_429_SESSION_RETRY) {
+    // Same exit, new session: this is what actually clears a free-quota 429.
+    vpngate429Streak++;
+    await dropGatewaySessions(`429 streak ${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY}`);
+    if (state.gateway && !state.gateway.exited) {
+      // The gateway holds the session in memory; restart so it re-registers.
+      state.gateway.stop();
+      state.gateway = null;
+      await sleep(1000);
+      startGateway(true);
+    }
+    log(`VPNGate 429: retrying on the same node with a fresh session (${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY})`);
+    return true;
+  }
+  if (reason === '429') vpngate429Streak = 0;
 
   if (reason === '429' || reason === 'egress') {
     const cur = nodes[vpngateIdx % nodes.length];
@@ -2027,9 +2124,24 @@ async function rotateVpngate(reason) {
   }
   await sleep(2000);
   await startSingbox();
-  const ok = await waitTcp(EGRESS_PORT, 30000);
-  log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=${ok}`);
-  return ok;
+  // A listening port only proves sing-box came up, not that the exit can reach
+  // the internet. Free VPNGate nodes die between selection and use all the
+  // time, so a rotate that only checked the socket reported ok=true for a node
+  // that could not carry a single request.
+  if (!(await waitTcp(EGRESS_PORT, 30000))) {
+    log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=false (port never opened)`);
+    return false;
+  }
+  const live = await verifyEgress(20000).catch(() => false);
+  if (!live) {
+    log(`VPNGate node #${vpngateIdx} ${vpngateKey(node)} port open but egress dead`);
+    // vpngateBurned holds node keys, not indices.
+    vpngateBurned.add(vpngateKey(node));
+    log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=false (no egress)`);
+    return false;
+  }
+  log(`VPNGate switched to #${vpngateIdx} ${vpngateKey(node)} reason=${reason || 'manual'} ok=true egress=live`);
+  return true;
 }
 
 // Scheduled full refresh: fetch a new CSV and re-test every candidate, rather

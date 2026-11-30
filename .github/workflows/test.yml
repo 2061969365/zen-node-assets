@@ -59,6 +59,30 @@ jobs:
           # Concatenated blocks only fail at runtime with "X is not defined";
           # that is how CF_WS_DIRECT_PATH reached a live host.
           node scripts/check-undefined.js "${{ matrix.template }}/index.js"
+      - name: vpngate probe budget and 429 handling
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require('fs');
+          const src = fs.readFileSync(process.env.TPL + '/index.js', 'utf8');
+          const must = [
+            ['selector budget restored', /VPNGATE_MAX_CANDIDATES \|\| 35/.test(src)
+                                       && /VPNGATE_CONCURRENCY \|\| 20/.test(src)],
+            ['no panel-host shrink',     !/PANEL_HOST \? 4/.test(src)],
+            ['429 resets session first', /reason === .429. && vpngate429Streak < VPNGATE_429_SESSION_RETRY/.test(src)],
+            ['rotate verifies egress',   /port open but egress dead/.test(src)],
+            ['select retries',           /runVpngateSelectWithRetry\(2\)/.test(src)],
+          ];
+          let bad = 0;
+          for (const [name, ok] of must) {
+            if (!ok) { console.error('MISS ' + name); bad++; }
+          }
+          if (bad) process.exit(1);
+          console.log('pass: ' + must.length + ' vpngate invariants');
+          JS
+        env:
+          TPL: ${{ matrix.template }}
+
 
 
       - name: cache release assets
