@@ -28,6 +28,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
       - name: selftest config
         run: |
           curl -fsSL -o /tmp/sing-box "$ASSETS_BASE_URL/sing-box"
@@ -95,6 +102,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
       - name: start node (direct egress)
         env:
           RELAY_TEST_EGRESS: direct
@@ -267,6 +281,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
       - name: start node (VPNGate egress)
         env:
           CURL_FIX_FORCE: '1'
@@ -372,6 +393,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
       - name: start node (direct egress)
         env:
           RELAY_TEST_EGRESS: direct

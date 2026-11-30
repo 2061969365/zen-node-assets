@@ -27,6 +27,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
 
       - name: start node (quick tunnel exposing its own PORT)
         env:
@@ -219,6 +226,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: cache node state dir
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zen-*/assets
+            .zen-*/scripts
+          key: zenassets-v2026.11.27-${{ github.job }}
 
       - name: start node (warp core + quick tunnel)
         env:

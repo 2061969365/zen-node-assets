@@ -189,19 +189,48 @@ async function rotateVpngate(reason) {
   saveVpngateIdx();
   const node = nodes[vpngateIdx];
   const endpoint = { ...node.endpoint, tag: 'vpngate-active' };
-  const cfg = {
-    log: { level: 'info' },
-    dns: {
-      servers: [{ type: 'https', tag: 'dns-remote', server: String(env.VPNGATE_DNS || '1.1.1.1'), detour: 'vpngate-active' }],
-      final: 'dns-remote',
-      strategy: 'prefer_ipv4',
-    },
-    endpoints: [endpoint],
-    outbounds: [{ type: 'direct', tag: 'direct' }],
-    inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
-    route: { final: 'vpngate-active' },
+
+  // Patch the live config instead of writing a fresh one. Rebuilding it dropped
+  // every inbound another block had injected (relay-vless, relay-tuic, cf-ws),
+  // so each rotation silently took the relay and the tunnel down.
+  const cfgPath = path.join(LOG_DIR, 'sb.json');
+  let cfg = null;
+  try {
+    cfg = JSON.parse(await fsp.readFile(cfgPath, 'utf8'));
+  } catch {
+    cfg = null;
+  }
+  if (!cfg || typeof cfg !== 'object') {
+    cfg = {
+      log: { level: 'info' },
+      outbounds: [{ type: 'direct', tag: 'direct' }],
+      inbounds: [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }],
+    };
+  }
+  // Replace only the egress endpoint and the route that points at it.
+  const keptEndpoints = (cfg.endpoints || []).filter((e) => e.tag !== 'vpngate-active');
+  cfg.endpoints = [endpoint, ...keptEndpoints];
+  cfg.dns = {
+    servers: [{ type: 'https', tag: 'dns-remote', server: String(env.VPNGATE_DNS || '1.1.1.1'), detour: 'vpngate-active' }],
+    final: 'dns-remote',
+    strategy: 'prefer_ipv4',
   };
-  await fsp.writeFile(path.join(LOG_DIR, 'sb.json'), JSON.stringify(cfg, null, 2));
+  if (!cfg.outbounds) cfg.outbounds = [{ type: 'direct', tag: 'direct' }];
+  if (!cfg.inbounds) {
+    cfg.inbounds = [{ type: 'mixed', tag: 'mixed-in', listen: '127.0.0.1', listen_port: EGRESS_PORT }];
+  }
+  // Keep any route rules other blocks added; only move the final outbound.
+  cfg.route = { ...(cfg.route || {}), final: 'vpngate-active' };
+  const injectedInbounds = (cfg.inbounds || [])
+    .map((i) => i.tag)
+    .filter((t) => t && t !== 'mixed-in');
+  if (injectedInbounds.length) {
+    cfg.route.rules = [
+      ...(cfg.route.rules || []).filter((r) => !(r && r.inbound && r.inbound.includes && r.inbound.includes('cf-ws'))),
+    ];
+  }
+  await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
+  if (injectedInbounds.length) log(`VPNGate rotate preserved inbounds: ${injectedInbounds.join(',')}`);
   if (state.singbox) {
     await state.singbox.stop();
     state.singbox = null;
