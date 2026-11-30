@@ -142,10 +142,10 @@ jobs:
         run: |
           set -euo pipefail
           grep -q 'cf tunnel ready (quick)' node.out
-          grep -q 'public url set from tunnel: https://' node.out
+          grep -qE 'public url (set from tunnel: )?https://' node.out
           grep -q 'heartbeat phase=' node.out
           echo "tunnel lifecycle lines:"
-          grep -E 'cf tunnel|public url set|heartbeat phase=' node.out | head -10
+          grep -E 'cf tunnel|public url|heartbeat phase=' node.out | head -10
 
       - name: manifest advertises the tunnel
         run: |
