@@ -23,10 +23,11 @@ new_mgmt = """ *   POST /_zen/node/v1/rollback    restore index.js.bak
  *   CPU_CAP_PERCENT=50   rolling-average cap on the WHOLE process tree
  *                        (node + wireproxy + grandchildren), % of one core
  *                        (100 = one full core, tree summed). 0 = disabled.
- *   CPU_TICK_MS=500      sampling period
+ *   CPU_TICK_MS=250      sampling period (also bounds pause granularity)
  *   CPU_WINDOW_SEC=15    rolling-average window; short bursts stay free,
  *                        only the average is capped (how the platform meters)
- *   CPU_MAX_PAUSE_MS=250 longest single SIGSTOP pause (keeps /healthz fast)
+ *   CPU_MAX_PAUSE_MS=225 longest single SIGSTOP pause (default = 90% of the
+ *                        tick; keeps /healthz answering quickly)
  *   A tiny helper process (same file, env-marked) duty-cycles SIGSTOP/SIGCONT
  *   on the tree to hold the average at the cap. Fail-open: if the helper or
  *   /proc is missing, the node runs uncapped but alive.
@@ -50,9 +51,15 @@ gov = r'''// ---- CPU governor (warp-wireproxy-cpu) ----------------------------
 function cpuGovernorWorkerMain() {
   const fs2 = require('fs');
   const path2 = require('path');
-  const TICK_MS = Math.max(100, Number(process.env.CPU_TICK_MS) || 500);
+  const TICK_MS = Math.max(100, Number(process.env.CPU_TICK_MS) || 250);
   const WINDOW_SEC = Math.max(3, Number(process.env.CPU_WINDOW_SEC) || 15);
-  const MAX_PAUSE_MS = Math.min(1000, Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || 250));
+  // The pause budget must be deep enough for the duty cycle: with the default
+  // 250ms tick a 225ms (90%) pause floor reaches ~10% duty, which holds the cap
+  // even against a heavy multi-core burner tree.
+  const MAX_PAUSE_MS = Math.min(
+    Math.round(TICK_MS * 0.9),
+    Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || Math.round(TICK_MS * 0.9)),
+  );
   const CAP = Math.max(1, Number(process.env.CPU_CAP_PERCENT) || 50);
   const ROOT = process.ppid;
   const SELF = process.pid;
@@ -108,6 +115,7 @@ function cpuGovernorWorkerMain() {
   const ring = [];
   let prev = null;
   let lastBatch = [];
+  let lastPauseMs = 0;
   let stops = 0;
   let throttledMs = 0;
   let lastAvg = 0;
@@ -144,13 +152,18 @@ function cpuGovernorWorkerMain() {
           const after = snap.ticks.get(pid);
           if (before != null && after != null && after >= before) used += after - before;
         }
+        // pct over the full interval (what the platform meters); demand over
+        // RUN time only (what the controller needs to size the next pause).
         const pct = dt > 0 ? (used / HZ / dt) * 100 : 0;
+        const runSec = Math.max(0.05, dt - lastPauseMs / 1000);
+        const demand = (used / HZ / runSec) * 100;
         ring.push(pct);
         if (ring.length > RING_MAX) ring.shift();
         const avg = ring.reduce((a, b) => a + b, 0) / ring.length;
         lastAvg = avg;
         if (avg > CAP) {
-          const pause = Math.min(MAX_PAUSE_MS, Math.round(TICK_MS * (1 - CAP / avg)));
+          const pause = Math.min(MAX_PAUSE_MS, Math.round(TICK_MS * (1 - CAP / Math.max(demand, avg))));
+          lastPauseMs = pause;
           const batch = [];
           for (const pid of snap.tree) {
             if (pid === SELF) continue;
@@ -165,7 +178,11 @@ function cpuGovernorWorkerMain() {
               wlog('throttle avg=' + avg.toFixed(1) + '% cap=' + CAP + '% pause=' + pause + 'ms stops=' + stops);
             }
             setTimeout(() => contBatch(batch), pause);
+          } else {
+            lastPauseMs = 0;
           }
+        } else {
+          lastPauseMs = 0;
         }
       }
       prev = { time: now, ticks: snap.ticks };
@@ -188,9 +205,12 @@ const cpuGovernor = {
 
 function startCpuGovernor() {
   cpuGovernor.capPercent = Math.max(0, Number(process.env.CPU_CAP_PERCENT ?? 50));
-  cpuGovernor.tickMs = Math.max(100, Number(process.env.CPU_TICK_MS) || 500);
+  cpuGovernor.tickMs = Math.max(100, Number(process.env.CPU_TICK_MS) || 250);
   cpuGovernor.windowSec = Math.max(3, Number(process.env.CPU_WINDOW_SEC) || 15);
-  cpuGovernor.maxPauseMs = Math.min(1000, Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || 250));
+  cpuGovernor.maxPauseMs = Math.min(
+    Math.round(cpuGovernor.tickMs * 0.9),
+    Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || Math.round(cpuGovernor.tickMs * 0.9)),
+  );
   if (!(cpuGovernor.capPercent > 0)) {
     log('cpu governor disabled (CPU_CAP_PERCENT=0)');
     return;

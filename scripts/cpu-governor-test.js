@@ -156,9 +156,6 @@ function summaryRow(r) {
     env: Object.assign({}, process.env, {
       __ZEN_CPU_GOVERNOR: '1',
       CPU_CAP_PERCENT: String(CAP),
-      CPU_TICK_MS: '500',
-      CPU_WINDOW_SEC: '15',
-      CPU_MAX_PAUSE_MS: '250',
       LOG_DIR: SCRATCH,
     }),
     stdio: 'ignore',
