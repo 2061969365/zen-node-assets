@@ -73,6 +73,8 @@ jobs:
             ['429 resets session first', /reason === .429. && vpngate429Streak < VPNGATE_429_SESSION_RETRY/.test(src)],
             ['rotate verifies egress',   /port open but egress dead/.test(src)],
             ['select retries',           /runVpngateSelectWithRetry\(2\)/.test(src)],
+            // a fixed selector must be able to reach an existing host
+            ['selector assets refreshed', /await ensureTemplateAssets\(\)/.test(src)],
           ];
           let bad = 0;
           for (const [name, ok] of must) {

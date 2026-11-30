@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-tunnel
- * Version:  2026.12.01.8
+ * Version:  2026.12.01.9
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-tunnel';
-const VERSION = '2026.12.01.8';
+const VERSION = '2026.12.01.9';
 const DEFAULT_NODE_ID = 'vpngate-tunnel-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1926,6 +1926,10 @@ const VPNGATE_VERIFIED_PATH = path.join(LOG_DIR, 'verified_nodes.json');
 
 async function runVpngateSelect() {
   await preflightVpngate();
+  // Verify/fetch the selector every run. ensureTemplateAssets() existed but was
+  // never called, so a host kept whatever copy it installed on day one -- a
+  // fixed selector could never reach it.
+  await ensureTemplateAssets();
   const csvPath = path.join(LOG_DIR, 'vpngate.csv');
   log('fetching VPNGate CSV');
   const csv = await fetchBuffer(VPNGATE_CSV_URL, 60000);

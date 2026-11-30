@@ -85,6 +85,10 @@ const VPNGATE_VERIFIED_PATH = path.join(LOG_DIR, 'verified_nodes.json');
 
 async function runVpngateSelect() {
   await preflightVpngate();
+  // Verify/fetch the selector every run. ensureTemplateAssets() existed but was
+  // never called, so a host kept whatever copy it installed on day one -- a
+  // fixed selector could never reach it.
+  await ensureTemplateAssets();
   const csvPath = path.join(LOG_DIR, 'vpngate.csv');
   log('fetching VPNGate CSV');
   const csv = await fetchBuffer(VPNGATE_CSV_URL, 60000);
