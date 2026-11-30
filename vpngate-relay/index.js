@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-relay
- * Version:  2026.12.01.5
+ * Version:  2026.12.01.6
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.12.01.5';
+const VERSION = '2026.12.01.6';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1898,11 +1898,16 @@ async function runVpngateSelect() {
   if (code !== 0) throw new Error(`vpngate select exited ${code}`);
   if (!fs.existsSync(outPath)) throw new Error('vpngate select produced no sb.json');
   await applyVpngateDns(outPath);
+  // The selector writes next to its --output (our LOG_DIR) and mirrors to /tmp.
+  // Copy only if it landed in /tmp instead; never fail the boot over this.
   try {
-    await fsp.copyFile('/tmp/verified_nodes.json', VPNGATE_VERIFIED_PATH);
+    if (!fs.existsSync(VPNGATE_VERIFIED_PATH)) {
+      await fsp.copyFile('/tmp/verified_nodes.json', VPNGATE_VERIFIED_PATH);
+    }
   } catch (e) {
-    log('verified nodes shadow copy failed:', e.message);
+    log('verified nodes shadow copy skipped:', e.message);
   }
+  if (!vpngatePoolSize()) log('warning: no verified nodes file; rotation will re-select on demand');
   vpngateBurned.clear();
   vpngateIdx = 0;
   saveVpngateIdx();

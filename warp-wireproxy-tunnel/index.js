@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy-tunnel
- * Version:  2026.12.01.5
+ * Version:  2026.12.01.6
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy-tunnel';
-const VERSION = '2026.12.01.5';
+const VERSION = '2026.12.01.6';
 const DEFAULT_NODE_ID = 'warp-wireproxy-tunnel-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';

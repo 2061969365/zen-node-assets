@@ -90,7 +90,7 @@ function cfInject(cfg) {
       listen: '127.0.0.1',
       listen_port: CF_SPLIT_PORT,
       users: [{ uuid: cfUuid }],
-      transport: { type: 'ws', path: CF_WS_DIRECT_PATH },
+      transport: { type: 'ws', path: CF_DIRECT_PATH },
     });
     if (!(cfg.outbounds || []).some((o) => o.tag === 'direct')) {
       cfg.outbounds = [{ type: 'direct', tag: 'direct' }, ...(cfg.outbounds || [])];

@@ -54,7 +54,11 @@ jobs:
           node-version: "20"
 
       - name: syntax
-        run: node --check "${{ matrix.template }}/index.js"
+        run: |
+          node --check "${{ matrix.template }}/index.js"
+          # Concatenated blocks only fail at runtime with "X is not defined";
+          # that is how CF_WS_DIRECT_PATH reached a live host.
+          node scripts/check-undefined.js "${{ matrix.template }}/index.js"
 
 
       - name: cache release assets
