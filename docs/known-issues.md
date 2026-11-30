@@ -193,3 +193,28 @@ index.js**。CI 增加了静态二进制回归检查（任何带 PT_INTERP 的 E
 附带修掉一个真实缺陷：`probe_and_select_vpngate.py` 把结果写到硬编码的 `/tmp/verified_nodes.json`，
 而 `/tmp` 在容器重启后会被清空，导致重启后无池可轮换。现在选择完成后会复制到
 `<LOG_DIR>/verified_nodes.json`，轮换优先读这个路径。
+
+## 11 面板不支持环境变量时无法配置（已修，2026.11.30.6）
+
+以前的全部配置都只能走环境变量，面板不提供该能力时 `CF_TUNNEL_TOKEN`、`RELAY_TCP_PORT`
+之类无处可填，模板等于不可用。
+
+现在启动时读取一个纯文本 `KEY=value` 文件，SFTP 编辑即可，不需要面板配合：
+
+查找顺序（第一个存在的生效）：
+
+1. `./.zen.env`
+2. `<LOG_DIR>/config.env`
+3. `./.zen/config.env`
+
+规则：
+
+- **真实环境变量优先**：面板支持变量时行为不变，且仍可覆盖文件。
+- 支持 `#` 注释、引号包裹、行尾注释。
+- 首次启动会在 `<LOG_DIR>/config.env` 写一份带注释的模板，列出所有可用键。
+- `node.log` 会打印 `config file: <path> (N value(s) applied from M key(s))`，
+  `/status` 的 `config` 字段给出实际生效的文件与键名。
+
+同时把 `vpngate-cf` / `*-tunnel` 模板改成**默认开启隧道**：选模板即意图，
+`CF_DISABLE=1` 才是关闭。此前要求额外 `CF_QUICK=1`，导致选了模板却没有
+`cloudflared` 二进制、也没有任何链接输出。

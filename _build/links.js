@@ -72,6 +72,55 @@ async function linksPut(name, lines, title) {
     updatedAt: new Date().toISOString(),
   });
   linksEnsureDir();
+
+// Ship a commented config template next to the links, so a panel without env
+// var support has an obvious file to edit over SFTP.
+async function writeConfigTemplate() {
+  const file = path.join(LOG_DIR, 'config.env');
+  try {
+    if (fs.existsSync(file)) return;
+    const body = [
+      '# zen-node configuration',
+      '#',
+      '# This file is read at startup. A real environment variable with the same',
+      '# name wins over a value here, so panels that do support env vars keep',
+      '# working and can still override.',
+      '#',
+      '# Edit, then restart the node.',
+      '',
+      '# --- cloudflared tunnel (vpngate-cf / *-tunnel templates) ---',
+      '# quick tunnel: leave everything commented, a random *.trycloudflare.com',
+      '# hostname is issued automatically.',
+      '# CF_DISABLE=1',
+      '# named tunnel with your own hostname (dashboard-managed):',
+      '# CF_TUNNEL_TOKEN=eyJhIjoi...',
+      '# CF_HOSTNAME=node.example.com',
+      '',
+      '# --- relay (vpngate-relay) ---',
+      '# Both must be ports the panel actually forwards to this container.',
+      '# RELAY_TCP_PORT=23456',
+      '# RELAY_UDP_PORT=23457',
+      '# Domain is learned from the first request; pin it only if needed.',
+      '# RELAY_HOST=node.example.com',
+      '# PUBLIC_URL=https://node.example.com',
+      '',
+      '# --- vpngate pool ---',
+      '# VPNGATE_REFRESH_SEC=3600',
+      '# VPNGATE_KEEP_NODES=3',
+      '',
+      '# --- misc ---',
+      '# HEARTBEAT_SEC=300',
+      '# ALLOW_DIRECT_FALLBACK=0',
+      '',
+    ].join('\n');
+    await fsp.writeFile(file, body, { mode: 0o600 });
+    log(`config template written to ${file}`);
+  } catch (e) {
+    log('config template write failed:', e.message);
+  }
+}
+
+writeConfigTemplate().catch(() => {});
   try {
     await fsp.writeFile(linksFileFor(name), linksRender(name), { mode: 0o600 });
   } catch (e) {

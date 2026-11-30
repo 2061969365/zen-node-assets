@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate
- * Version:  2026.11.30.6
+ * Version:  2026.11.30.7
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,10 +49,64 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate';
-const VERSION = '2026.11.30.6';
+const VERSION = '2026.11.30.7';
 const DEFAULT_NODE_ID = 'vpngate-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
+
+// ---- config file ---------------------------------------------------------
+// Many panels give you SFTP but no way to set environment variables. Read a
+// plain `KEY=value` file so a token or a port can be configured by editing one
+// file, no panel support required.
+//
+// Lookup order (first existing wins, values from it are applied):
+//   ./.zen.env, ./.zen/config.env, $LOG_DIR/config.env
+// Real environment variables always win over the file, so a panel that does
+// support env vars keeps working and can still override.
+function parseEnvFile(text) {
+  const out = {};
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    // Strip an inline comment only when it is preceded by whitespace.
+    val = val.replace(/\s+#.*$/, '');
+    out[key] = val;
+  }
+  return out;
+}
+
+function loadEnvFile() {
+  const bootLogDir = path.resolve(process.env.LOG_DIR || '.zen');
+  const candidates = [
+    path.resolve('.zen.env'),
+    path.join(bootLogDir, 'config.env'),
+    path.resolve('.zen', 'config.env'),
+  ];
+  for (const file of candidates) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const parsed = parseEnvFile(fs.readFileSync(file, 'utf8'));
+      let applied = 0;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (process.env[k] != null && process.env[k] !== '') continue;
+        process.env[k] = v;
+        applied++;
+      }
+      return { file, applied, keys: Object.keys(parsed) };
+    } catch {}
+  }
+  return null;
+}
+
+const ENV_FILE = loadEnvFile();
 
 const env = process.env;
 // PORT 是通用约定；Pterodactyl/KataBump 一类面板用 SERVER_PORT。
@@ -1236,6 +1290,11 @@ async function status() {
     },
     mem: memInfo(),
     gateway,
+    config: {
+      file: ENV_FILE ? ENV_FILE.file : '',
+      keys: ENV_FILE ? ENV_FILE.keys : [],
+      configEnvExists: fs.existsSync(path.join(LOG_DIR, 'config.env')),
+    },
     egress: state.egress,
     egressFallbackToDirect: !!state.egressFallbackToDirect,
   };
@@ -1461,6 +1520,7 @@ process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 reportPreviousExit();
 
 server.listen(PORT, '0.0.0.0', () => {
+  if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);
   if (!PUBLIC_URL) log('PUBLIC_URL not detected; set it for console node registration');
   startWatchdog();
@@ -2166,6 +2226,55 @@ async function linksPut(name, lines, title) {
     updatedAt: new Date().toISOString(),
   });
   linksEnsureDir();
+
+// Ship a commented config template next to the links, so a panel without env
+// var support has an obvious file to edit over SFTP.
+async function writeConfigTemplate() {
+  const file = path.join(LOG_DIR, 'config.env');
+  try {
+    if (fs.existsSync(file)) return;
+    const body = [
+      '# zen-node configuration',
+      '#',
+      '# This file is read at startup. A real environment variable with the same',
+      '# name wins over a value here, so panels that do support env vars keep',
+      '# working and can still override.',
+      '#',
+      '# Edit, then restart the node.',
+      '',
+      '# --- cloudflared tunnel (vpngate-cf / *-tunnel templates) ---',
+      '# quick tunnel: leave everything commented, a random *.trycloudflare.com',
+      '# hostname is issued automatically.',
+      '# CF_DISABLE=1',
+      '# named tunnel with your own hostname (dashboard-managed):',
+      '# CF_TUNNEL_TOKEN=eyJhIjoi...',
+      '# CF_HOSTNAME=node.example.com',
+      '',
+      '# --- relay (vpngate-relay) ---',
+      '# Both must be ports the panel actually forwards to this container.',
+      '# RELAY_TCP_PORT=23456',
+      '# RELAY_UDP_PORT=23457',
+      '# Domain is learned from the first request; pin it only if needed.',
+      '# RELAY_HOST=node.example.com',
+      '# PUBLIC_URL=https://node.example.com',
+      '',
+      '# --- vpngate pool ---',
+      '# VPNGATE_REFRESH_SEC=3600',
+      '# VPNGATE_KEEP_NODES=3',
+      '',
+      '# --- misc ---',
+      '# HEARTBEAT_SEC=300',
+      '# ALLOW_DIRECT_FALLBACK=0',
+      '',
+    ].join('\n');
+    await fsp.writeFile(file, body, { mode: 0o600 });
+    log(`config template written to ${file}`);
+  } catch (e) {
+    log('config template write failed:', e.message);
+  }
+}
+
+writeConfigTemplate().catch(() => {});
   try {
     await fsp.writeFile(linksFileFor(name), linksRender(name), { mode: 0o600 });
   } catch (e) {

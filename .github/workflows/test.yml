@@ -160,6 +160,30 @@ jobs:
           });
           '
 
+          echo "config file (.zen.env) is honoured"
+          CFG="$PWD/.zen-envconfig-${{ matrix.template }}"
+          mkdir -p "$CFG"
+          cat > "$CFG/.zen.env" <<'EOF'
+          # only set when the env does not already define them
+          HEARTBEAT_SEC=30
+          LOG_MARKER_FROM_FILE=yes
+          EOF
+          cd "$CFG"
+          PORT2=$((PORT + 200))
+          ZEN_PORT2=$((ZEN_PORT + 200))
+          EGRESS_PORT2=$((EGRESS_PORT + 200))
+          PORT=$PORT2 ZEN_PORT=$ZEN_PORT2 EGRESS_PORT=$EGRESS_PORT2 \
+            NODE_TOKEN=test EGRESS_MODE=direct CF_DISABLE=1 LOG_DIR="$CFG/.zen" \
+            node "$GITHUB_WORKSPACE/${{ matrix.template }}/index.js" > "$CFG/cfg.log" 2>&1 &
+          cfg_pid=$!
+          for i in $(seq 1 40); do grep -q 'config file:' "$CFG/cfg.log" && break; sleep 1; done
+          grep 'config file:' "$CFG/cfg.log"
+          grep -q '.zen.env' "$CFG/cfg.log"
+          kill $cfg_pid 2>/dev/null || true
+          sleep 1
+          cd "$GITHUB_WORKSPACE"
+          test -f "$CFG/.zen/config.env"
+
           echo "links directory"
           test -d ".zen-${{ matrix.template }}/links"
           find ".zen-${{ matrix.template }}/links" -type f | sort
