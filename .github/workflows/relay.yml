@@ -228,7 +228,7 @@ jobs:
           grep -q '@learned\.example\.com:' "$LINKS/relay.txt"
           grep -q '^url=http://learned\.example\.com' "$LINKS/node.txt"
 
-      - name: bootstrap walks the whole verified pool
+      - name: vpngate refresh surface exists even without a pool
         run: |
           set -euo pipefail
           curl -s -H 'Authorization: Bearer testtoken' \
@@ -237,11 +237,13 @@ jobs:
           python3 - <<'PY'
           import json
           d = json.load(open('vg.json'))
-          assert d['pool'] >= 1, d
-          assert 'verifiedFile' in d and d['verifiedFile'].endswith('verified_nodes.json'), d
-          print('pool=', d['pool'], 'intervalSec=', d['intervalSec'])
+          # RELAY_TEST_EGRESS=direct skips the selector, so there is no pool; the
+          # management surface must still answer with the real interval.
+          assert d['intervalSec'] == 3600, d
+          assert d['verifiedFile'].endswith('verified_nodes.json'), d
+          assert d['pool'] == 0, d
+          print('refresh surface ok, pool=', d['pool'])
           PY
-          # a manual refresh must be accepted asynchronously
           code=$(curl -s -o refresh.json -w '%{http_code}' -m 20 -X POST \
             -H 'Authorization: Bearer testtoken' \
             http://127.0.0.1:18080/_zen/node/v1/vpngate/refresh || true)
@@ -334,6 +336,27 @@ jobs:
           echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
           test -n "$VLESS_IP" -a "$VLESS_IP" != "$RUNNER_IP"
           test -n "$TUIC_IP" -a "$TUIC_IP" != "$RUNNER_IP"
+      - name: vpngate pool is tracked and refreshable
+        run: |
+          set -euo pipefail
+          curl -s -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/vpngate > vg.json
+          cat vg.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('vg.json'))
+          assert d['pool'] >= 1, d
+          assert 'verifiedFile' in d and d['verifiedFile'].endswith('verified_nodes.json'), d
+          print('pool=', d['pool'], 'intervalSec=', d['intervalSec'])
+          PY
+          # a manual refresh must be accepted asynchronously
+          code=$(curl -s -o refresh.json -w '%{http_code}' -m 20 -X POST \
+            -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/vpngate/refresh || true)
+          echo "refresh code=$code"; cat refresh.json
+          test "$code" = "202"
+          python3 -c "import json;r=json.load(open('refresh.json'));assert r['refreshing'] is True,r;print('refresh accepted')"
+
       - name: dump logs on failure
         if: failure()
         run: |
