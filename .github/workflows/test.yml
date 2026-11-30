@@ -132,6 +132,24 @@ jobs:
           echo "https egress probe path (CONNECT tunnel)"
           node "$GITHUB_WORKSPACE/scripts/check-https-probe.js" "${{ matrix.template }}/index.js"
 
+          echo "config file (.zen.env) is honoured without panel env support"
+          CFG="$GITHUB_WORKSPACE/cfgtest-${{ matrix.template }}"
+          rm -rf "$CFG"; mkdir -p "$CFG"
+          cp "$GITHUB_WORKSPACE/${{ matrix.template }}/index.js" "$CFG/index.js"
+          printf 'HEARTBEAT_SEC=45\nLOG_MARKER_FROM_FILE=yes\n' > "$CFG/.zen.env"
+          PORT2=$((PORT + 200)); ZEN_PORT2=$((ZEN_PORT + 200)); EGRESS_PORT2=$((EGRESS_PORT + 400))
+          ( cd "$CFG" && env -u HEARTBEAT_SEC \
+              PORT=$PORT2 ZEN_PORT=$ZEN_PORT2 EGRESS_PORT=$EGRESS_PORT2 \
+              NODE_TOKEN=test EGRESS_MODE=direct CF_DISABLE=1 LOG_DIR="$CFG/.zen" \
+              node "$CFG/index.js" > "$CFG/cfg.log" 2>&1 & echo $! > "$CFG/pid" )
+          for i in $(seq 1 40); do grep -q 'config file:' "$CFG/cfg.log" && break; sleep 1; done
+          grep 'config file:' "$CFG/cfg.log"
+          grep -q 'config file: .*\.zen\.env (2 value(s) applied from 2 key(s))' "$CFG/cfg.log"
+          test -f "$CFG/.zen/config.env"
+          head -3 "$CFG/.zen/config.env"
+          kill "$(cat "$CFG/pid")" 2>/dev/null || true
+          sleep 1
+
           echo "links directory"
           test -d ".zen-${{ matrix.template }}/links"
           find ".zen-${{ matrix.template }}/links" -type f | sort

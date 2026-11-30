@@ -13,7 +13,7 @@ const out = core
   .replace(/__TEMPLATE__/g, 'warp-wireproxy-tunnel')
   .replace(/__NODE_ID__/g, 'warp-wireproxy-tunnel-1')
   .replace(/__ALLOW_FALLBACK__/g, 'false')
-  .replace(/__VERSION__/g, '2026.11.30.7')
+  .replace(/__VERSION__/g, '2026.11.30.8')
   .replace('// __UPDATE_BLOCK__', () => update)
   .replace('// __TEMPLATE_BLOCK__', () => block + '\n' + links + '\n' + tunnel);
 

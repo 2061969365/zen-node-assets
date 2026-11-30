@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-tunnel
- * Version:  2026.11.30.7
+ * Version:  2026.11.30.8
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-tunnel';
-const VERSION = '2026.11.30.7';
+const VERSION = '2026.11.30.8';
 const DEFAULT_NODE_ID = 'vpngate-tunnel-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -86,11 +86,22 @@ function parseEnvFile(text) {
 function loadEnvFile() {
   const bootLogDir = path.resolve(process.env.LOG_DIR || '.zen');
   const candidates = [
-    path.resolve('.zen.env'),
+    // next to index.js -- works no matter where the process is started from
+    path.join(process.cwd(), '.zen.env'),
     path.join(bootLogDir, 'config.env'),
+    // the default state dir, for a host that keeps LOG_DIR untouched
     path.resolve('.zen', 'config.env'),
   ];
-  for (const file of candidates) {
+  // De-duplicate while preserving order, so a repeated candidate cannot hide a
+  // later one.
+  const seen = new Set();
+  const unique = candidates.filter((f) => {
+    const k = path.resolve(f);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  for (const file of unique) {
     try {
       if (!fs.existsSync(file)) continue;
       const parsed = parseEnvFile(fs.readFileSync(file, 'utf8'));
