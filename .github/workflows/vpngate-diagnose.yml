@@ -96,8 +96,10 @@ jobs:
           KEEP: ${{ github.event.inputs.keep_nodes || '3' }}
           CONC: ${{ github.event.inputs.concurrency || '20' }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           cd .zen-diagnose
+          # No `set -e`: exit 1 means "no live node", which is the answer we are
+          # here to read, not a harness failure.
           python3 scripts/probe_and_select_vpngate.py \
             --csv vpngate.csv \
             --output "$PWD/sb.json" \
