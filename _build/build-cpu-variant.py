@@ -1,0 +1,298 @@
+import io
+import os
+import shutil
+
+SRC = os.path.join('..', 'warp-wireproxy', 'index.js')
+DST_DIR = 'warp-wireproxy-cpu'
+DST = os.path.join(DST_DIR, 'index.js')
+
+os.makedirs(DST_DIR, exist_ok=True)
+shutil.copyfile(SRC, DST)
+src = io.open(DST, encoding='utf-8').read()
+
+# ---- 1) header comment ------------------------------------------------------
+old_hdr = " * Template: warp-wireproxy\n * Version:  2026.12.02.1"
+new_hdr = " * Template: warp-wireproxy-cpu\n * Version:  2026.12.02.2"
+assert old_hdr in src, 'header anchor'
+src = src.replace(old_hdr, new_hdr, 1)
+
+old_mgmt = " *   POST /_zen/node/v1/rollback    restore index.js.bak\n */"
+new_mgmt = """ *   POST /_zen/node/v1/rollback    restore index.js.bak
+ *
+ * CPU cap (this variant):
+ *   CPU_CAP_PERCENT=50   rolling-average cap on the WHOLE process tree
+ *                        (node + wireproxy + grandchildren), % of one core
+ *                        (100 = one full core, tree summed). 0 = disabled.
+ *   CPU_TICK_MS=500      sampling period
+ *   CPU_WINDOW_SEC=15    rolling-average window; short bursts stay free,
+ *                        only the average is capped (how the platform meters)
+ *   CPU_MAX_PAUSE_MS=250 longest single SIGSTOP pause (keeps /healthz fast)
+ *   A tiny helper process (same file, env-marked) duty-cycles SIGSTOP/SIGCONT
+ *   on the tree to hold the average at the cap. Fail-open: if the helper or
+ *   /proc is missing, the node runs uncapped but alive.
+ */"""
+assert old_mgmt in src, 'management block anchor'
+src = src.replace(old_mgmt, new_mgmt, 1)
+
+# ---- 2) governor module + worker early-exit, before const TEMPLATE ----------
+anchor = "const TEMPLATE = 'warp-wireproxy';"
+gov = r'''// ---- CPU governor (warp-wireproxy-cpu) ------------------------------------
+// Free panels meter the *average* CPU of the container and, when it stays high,
+// kill the server silently and refuse restarts for hours ("stopped N times in
+// the last 24 hours for using too much CPU"). There is no advance warning, so
+// the only defense is a hard cap. A process cannot SIGSTOP itself (its own
+// bookkeeping would freeze), so index.js spawns a tiny helper (this same file,
+// env-marked) that watches the full process tree from /proc and duty-cycles
+// SIGSTOP/SIGCONT: run ~cap/usage of each tick, pause the rest. /healthz keeps
+// answering (pauses <= CPU_MAX_PAUSE_MS), and short bursts are free because the
+// cap applies to the rolling window, not the instantaneous value.
+
+function cpuGovernorWorkerMain() {
+  const fs2 = require('fs');
+  const path2 = require('path');
+  const TICK_MS = Math.max(100, Number(process.env.CPU_TICK_MS) || 500);
+  const WINDOW_SEC = Math.max(3, Number(process.env.CPU_WINDOW_SEC) || 15);
+  const MAX_PAUSE_MS = Math.min(1000, Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || 250));
+  const CAP = Math.max(1, Number(process.env.CPU_CAP_PERCENT) || 50);
+  const ROOT = process.ppid;
+  const SELF = process.pid;
+  const HZ = 100; // USER_HZ on Linux; /proc tick accounting unit
+  const RING_MAX = Math.max(4, Math.round((WINDOW_SEC * 1000) / TICK_MS));
+
+  let logPath = null;
+  try {
+    const dir = process.env.LOG_DIR || '.zen';
+    fs2.mkdirSync(dir, { recursive: true });
+    logPath = path2.join(dir, 'cpu-governor.log');
+  } catch {}
+  const wlog = (msg) => {
+    if (!logPath) return;
+    try { fs2.appendFileSync(logPath, new Date().toISOString() + ' ' + msg + '\n'); } catch {}
+  };
+
+  const readTicks = (pid) => {
+    try {
+      const raw = fs2.readFileSync('/proc/' + pid + '/stat', 'utf8');
+      const rest = raw.slice(raw.lastIndexOf(')') + 2).trim().split(' ');
+      // rest[0]=state(field3); ppid=field4=>rest[1]; utime=field14=>rest[11]; stime=field15=>rest[12]
+      return { ppid: Number(rest[1]), ticks: Number(rest[11]) + Number(rest[12]) };
+    } catch { return null; }
+  };
+
+  const scanTree = () => {
+    let names;
+    try { names = fs2.readdirSync('/proc'); } catch { return null; }
+    const ppids = new Map();
+    const ticks = new Map();
+    for (const n of names) {
+      const c = n.charCodeAt(0);
+      if (c < 48 || c > 57) continue;
+      const pid = Number(n);
+      const t = readTicks(pid);
+      if (!t) continue;
+      ppids.set(pid, t.ppid);
+      ticks.set(pid, t.ticks);
+    }
+    const tree = [];
+    const stack = [ROOT];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const [pid, ppid] of ppids) {
+        if (pid !== SELF && ppid === cur) { tree.push(pid); stack.push(pid); }
+      }
+    }
+    if (ticks.has(ROOT)) tree.push(ROOT);
+    return { tree, ticks };
+  };
+
+  const ring = [];
+  let prev = null;
+  let lastBatch = [];
+  let stops = 0;
+  let throttledMs = 0;
+  let lastAvg = 0;
+
+  const contBatch = (batch) => {
+    for (const pid of batch) { try { process.kill(pid, 'SIGCONT'); } catch {} }
+  };
+
+  const workerExit = () => {
+    try { contBatch(lastBatch); } catch {}
+    wlog('worker exit stops=' + stops + ' throttledMs=' + throttledMs);
+    process.exit(0);
+  };
+  process.on('SIGTERM', workerExit);
+  process.on('SIGINT', workerExit);
+
+  wlog('worker start root=' + ROOT + ' cap=' + CAP + '% tick=' + TICK_MS + 'ms window=' + WINDOW_SEC + 's maxPause=' + MAX_PAUSE_MS + 'ms');
+
+  setInterval(() => {
+    try {
+      if (process.ppid !== ROOT) { workerExit(); return; } // parent died/restarted
+      const snap = scanTree();
+      if (!snap) {
+        wlog('no /proc — exiting, app runs uncapped (fail-open)');
+        workerExit();
+        return;
+      }
+      const now = Date.now();
+      if (prev) {
+        const dt = (now - prev.time) / 1000;
+        let used = 0;
+        for (const pid of snap.tree) {
+          const before = prev.ticks.get(pid);
+          const after = snap.ticks.get(pid);
+          if (before != null && after != null && after >= before) used += after - before;
+        }
+        const pct = dt > 0 ? (used / HZ / dt) * 100 : 0;
+        ring.push(pct);
+        if (ring.length > RING_MAX) ring.shift();
+        const avg = ring.reduce((a, b) => a + b, 0) / ring.length;
+        lastAvg = avg;
+        if (avg > CAP) {
+          const pause = Math.min(MAX_PAUSE_MS, Math.round(TICK_MS * (1 - CAP / avg)));
+          const batch = [];
+          for (const pid of snap.tree) {
+            if (pid === SELF) continue;
+            if (!readTicks(pid)) continue; // vanished between scan and signal
+            try { process.kill(pid, 'SIGSTOP'); batch.push(pid); } catch {}
+          }
+          if (batch.length) {
+            lastBatch = batch;
+            stops++;
+            throttledMs += pause;
+            if (stops === 1 || stops % 20 === 0) {
+              wlog('throttle avg=' + avg.toFixed(1) + '% cap=' + CAP + '% pause=' + pause + 'ms stops=' + stops);
+            }
+            setTimeout(() => contBatch(batch), pause);
+          }
+        }
+      }
+      prev = { time: now, ticks: snap.ticks };
+    } catch (e) {
+      wlog('worker tick error: ' + (e && e.message));
+    }
+  }, TICK_MS);
+}
+
+const cpuGovernor = {
+  enabled: false,
+  capPercent: 0,
+  tickMs: 0,
+  windowSec: 0,
+  maxPauseMs: 0,
+  helperPid: 0,
+  startedAt: 0,
+  lastError: '',
+};
+
+function startCpuGovernor() {
+  cpuGovernor.capPercent = Math.max(0, Number(process.env.CPU_CAP_PERCENT ?? 50));
+  cpuGovernor.tickMs = Math.max(100, Number(process.env.CPU_TICK_MS) || 500);
+  cpuGovernor.windowSec = Math.max(3, Number(process.env.CPU_WINDOW_SEC) || 15);
+  cpuGovernor.maxPauseMs = Math.min(1000, Math.max(50, Number(process.env.CPU_MAX_PAUSE_MS) || 250));
+  if (!(cpuGovernor.capPercent > 0)) {
+    log('cpu governor disabled (CPU_CAP_PERCENT=0)');
+    return;
+  }
+  if (process.platform !== 'linux') {
+    cpuGovernor.lastError = 'needs Linux /proc — running without a cap (fail-open)';
+    log('cpu governor: ' + cpuGovernor.lastError);
+    return;
+  }
+  try {
+    const helper = spawn(process.execPath, [__filename], {
+      env: Object.assign({}, process.env, { __ZEN_CPU_GOVERNOR: '1' }),
+      stdio: 'ignore',
+    });
+    cpuGovernor.helperPid = helper.pid || 0;
+    cpuGovernor.enabled = true;
+    cpuGovernor.startedAt = Date.now();
+    helper.on('exit', (code, signal) => {
+      cpuGovernor.enabled = false;
+      cpuGovernor.lastError = 'helper exited code=' + code + ' signal=' + (signal || '');
+      log('cpu governor helper stopped: ' + cpuGovernor.lastError);
+    });
+    helper.unref();
+    log('cpu governor started helper=' + cpuGovernor.helperPid + ' cap=' + cpuGovernor.capPercent + '%');
+  } catch (e) {
+    cpuGovernor.lastError = 'helper spawn failed: ' + e.message;
+    log('cpu governor: ' + cpuGovernor.lastError);
+  }
+}
+
+function cpuGovernorStatus() {
+  let helperAlive = false;
+  if (cpuGovernor.helperPid > 0) {
+    try { process.kill(cpuGovernor.helperPid, 0); helperAlive = true; } catch {}
+  }
+  return {
+    enabled: cpuGovernor.enabled,
+    helperAlive: helperAlive,
+    helperPid: cpuGovernor.helperPid,
+    capPercent: cpuGovernor.capPercent,
+    tickMs: cpuGovernor.tickMs,
+    windowSec: cpuGovernor.windowSec,
+    maxPauseMs: cpuGovernor.maxPauseMs,
+    startedAt: cpuGovernor.startedAt ? new Date(cpuGovernor.startedAt).toISOString() : '',
+    lastError: cpuGovernor.lastError,
+  };
+}
+
+// Helper entry: stop evaluating the app entirely (CommonJS allows top-level return).
+if (process.env.__ZEN_CPU_GOVERNOR === '1') {
+  cpuGovernorWorkerMain();
+  return;
+}
+
+'''
+assert anchor in src, 'TEMPLATE anchor'
+src = src.replace(anchor, gov + anchor, 1)
+
+# ---- 3) name consts ---------------------------------------------------------
+src = src.replace("const TEMPLATE = 'warp-wireproxy';", "const TEMPLATE = 'warp-wireproxy-cpu';", 1)
+src = src.replace("const VERSION = '2026.12.02.1';", "const VERSION = '2026.12.02.2';", 1)
+src = src.replace("const DEFAULT_NODE_ID = 'warp-wireproxy-1';", "const DEFAULT_NODE_ID = 'warp-wireproxy-cpu-1';", 1)
+
+# ---- 4) tail extension block (same pattern the file already uses) -----------
+tail = r'''
+
+// ---- CPU governor extension (warp-wireproxy-cpu) ---------------------------
+startAll = (function (orig) {
+  return async function () {
+    startCpuGovernor(); // cap in place before boot probing / downloads burn CPU
+    return orig();
+  };
+})(startAll);
+
+status = (function (orig) {
+  return async function () {
+    const s = await orig();
+    s.cpuGovernor = cpuGovernorStatus();
+    return s;
+  };
+})(status);
+
+manifest = (function (orig) {
+  return function () {
+    const m = orig();
+    m.cpuGovernor = {
+      capPercent: cpuGovernor.capPercent,
+      tickMs: cpuGovernor.tickMs,
+      windowSec: cpuGovernor.windowSec,
+      maxPauseMs: cpuGovernor.maxPauseMs,
+    };
+    return m;
+  };
+})(manifest);
+
+process.on('exit', () => {
+  if (cpuGovernor.helperPid > 0) {
+    try { process.kill(cpuGovernor.helperPid, 'SIGTERM'); } catch {}
+  }
+});
+'''
+src = src.rstrip() + tail
+
+io.open(DST, 'w', encoding='utf-8', newline='\n').write(src)
+print('BUILT', DST, len(src), 'bytes')
