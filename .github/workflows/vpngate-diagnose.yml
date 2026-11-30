@@ -1,0 +1,198 @@
+name: vpngate-pool-diagnose
+
+# Answers exactly one question: is any VPNGate node, right now, able to return
+# HTTP 200 from the free chat endpoint? Runs the shipped selector unmodified and
+# then prints a per-candidate verdict table, so a "the template is broken"
+# report can be separated from "there are no usable free nodes".
+#
+# Manual by default; also runs on a schedule so there is a trend to look at.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidates:
+        description: "How many candidates to probe (phase two)"
+        required: false
+        default: "35"
+      keep_nodes:
+        description: "Stop after this many 200 nodes"
+        required: false
+        default: "3"
+      concurrency:
+        description: "Phase-two workers"
+        required: false
+        default: "20"
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  contents: read
+
+env:
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02
+
+jobs:
+  diagnose:
+    name: diagnose
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: cache release assets
+        uses: actions/cache@v4
+        with:
+          path: /tmp/assets
+          key: assets-v2026.12.02-diag
+
+      - name: assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/assets
+          for f in sing-box zen-direct curl sha256sums.txt \
+                   probe_and_select_vpngate.py vpngate_to_singbox.py; do
+            if [ -s "/tmp/assets/$f" ]; then echo "cached: $f"; continue; fi
+            curl -fsSL --retry 3 -o "/tmp/assets/$f" "$ASSETS_BASE_URL/$f"
+          done
+          chmod +x /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl
+          cd /tmp/assets && sha256sum -c --ignore-missing sha256sums.txt
+
+      - name: expose python module
+        run: |
+          set -euo pipefail
+          mkdir -p .zen-diagnose/scripts
+          cp /tmp/assets/probe_and_select_vpngate.py .zen-diagnose/scripts/
+          cp /tmp/assets/vpngate_to_singbox.py .zen-diagnose/scripts/
+          echo "PYTHONPATH=$PWD/.zen-diagnose/scripts" >> "$GITHUB_ENV"
+
+      - name: fetch the CSV the way the node does
+        run: |
+          set -euo pipefail
+          mkdir -p .zen-diagnose
+          curl -fsSL --retry 3 -o .zen-diagnose/vpngate.csv \
+            "https://www.vpngate.net/api/iphone/"
+          wc -c .zen-diagnose/vpngate.csv
+          # Count the TCP-convertible candidates the selector itself will see.
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, '.zen-diagnose/scripts')
+          import vpngate_to_singbox as v2s
+          text = open('.zen-diagnose/vpngate.csv', encoding='utf-8', errors='replace').read()
+          cands = list(v2s._iter_tcp_candidates(text))
+          print(f'candidates in CSV: {len(cands)}')
+          PY
+
+      - name: run the shipped selector
+        env:
+          CAND: ${{ github.event.inputs.candidates || '35' }}
+          KEEP: ${{ github.event.inputs.keep_nodes || '3' }}
+          CONC: ${{ github.event.inputs.concurrency || '20' }}
+        run: |
+          set -euo pipefail
+          cd .zen-diagnose
+          python3 scripts/probe_and_select_vpngate.py \
+            --csv vpngate.csv \
+            --output "$PWD/sb.json" \
+            --zen-bin /tmp/assets/zen-direct \
+            --singbox-bin /tmp/assets/sing-box \
+            --concurrency "$CONC" \
+            --phase1-concurrency 50 \
+            --max-candidates "$CAND" \
+            --keep-nodes "$KEEP" \
+            --mixed-port 18080 \
+            > select.log 2>&1
+          code=$?
+          echo "selector exit=$code"
+          cat select.log
+          # exit=1 means "no live node", which is a valid answer here, not a
+          # harness failure; surface it as an output instead of failing the job.
+          echo "selector_exit=$code" >> "$GITHUB_ENV"
+          echo "SELECTOR_EXIT=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: verdict
+        id: verdict
+        run: |
+          set -euo pipefail
+          cd .zen-diagnose
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          log = Path('select.log').read_text(encoding='utf-8', errors='replace')
+          pool = Path('verified_nodes.json')
+          nodes = json.loads(pool.read_text()) if pool.exists() else []
+
+          rejected = re.findall(r'真实发包未过 200: (.+)', log)
+          codes = {}
+          for r in rejected:
+              m = re.search(r'HTTP/\d(?:\.\d)? (\d{3})', r)
+              key = m.group(1) if m else ('timeout' if 'rc=28' in r else r.strip()[:32])
+              codes[key] = codes.get(key, 0) + 1
+
+          alive = re.search(r'筛选出 (\d+) 个存活节点', log)
+          tested = re.search(r'测了 (\d+) 个候选', log)
+          verified = re.search(r'获得 (\d+) 个成功返回 HTTP 200', log)
+
+          print('=' * 60)
+          print(f"alive (TCP handshake) : {alive.group(1) if alive else '?'}")
+          print(f"tested (phase two)    : {tested.group(1) if tested else '?'}")
+          print(f"verified 200          : {verified.group(1) if verified else len(nodes)}")
+          print('-' * 60)
+          print('rejections by status:')
+          for k, v in sorted(codes.items(), key=lambda kv: -kv[1]):
+              print(f"  {v:>3}  {k}")
+          print('-' * 60)
+          if nodes:
+              print('VERIFIED NODES:')
+              for n in nodes:
+                  ep = n.get('endpoint', {})
+                  print(f"  {ep.get('server')}:{ep.get('server_port')} "
+                        f"{n.get('country_short','')} {n.get('latency_ms')}ms")
+          else:
+              print('VERIFIED NODES: none')
+          print('=' * 60)
+          print('CONCLUSION:',
+                'pool has live nodes' if nodes else
+                'no VPNGate node can serve a 200 right now (not a code fault)')
+
+          Path('summary.txt').write_text(
+              f"verified={len(nodes)} codes={codes}\n", encoding='utf-8')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
+              fh.write('## VPNGate pool diagnosis\n\n')
+              fh.write(f"- alive (TCP): {alive.group(1) if alive else '?'}\n")
+              fh.write(f"- tested: {tested.group(1) if tested else '?'}\n")
+              fh.write(f"- verified 200: {len(nodes)}\n\n")
+              if codes:
+                  fh.write('| count | reason |\n|---|---|\n')
+                  for k, v in sorted(codes.items(), key=lambda kv: -kv[1]):
+                      fh.write(f'| {v} | {k} |\n')
+              if nodes:
+                  fh.write('\n### verified\n\n')
+                  for n in nodes:
+                      ep = n.get('endpoint', {})
+                      fh.write(f"- `{ep.get('server')}:{ep.get('server_port')}` "
+                               f"{n.get('country_short','')} {n.get('latency_ms')}ms\n")
+          PY
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vpngate-diagnose
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            .zen-diagnose/select.log
+            .zen-diagnose/verified_nodes.json
+            .zen-diagnose/sb.json
+            .zen-diagnose/summary.txt
+            .zen-diagnose/vpngate.csv
