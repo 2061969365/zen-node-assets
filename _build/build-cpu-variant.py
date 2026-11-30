@@ -2,8 +2,10 @@ import io
 import os
 import shutil
 
-SRC = os.path.join('..', 'warp-wireproxy', 'index.js')
-DST_DIR = 'warp-wireproxy-cpu'
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SRC = os.path.join(ROOT, 'warp-wireproxy', 'index.js')
+DST_DIR = os.path.join(ROOT, 'warp-wireproxy-cpu')
 DST = os.path.join(DST_DIR, 'index.js')
 
 os.makedirs(DST_DIR, exist_ok=True)
