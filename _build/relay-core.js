@@ -14,12 +14,36 @@ function relayInt(v) {
 
 function relayBuildInbounds(o) {
   const out = [];
+  // Two VLESS inbounds on two ports, same credentials, different egress:
+  //   relay-vless  -> route.final (the VPNGate endpoint)
+  //   relay-direct -> the 'direct' outbound (the host's own IP)
+  // Serving both from one process means a client can switch egress by changing
+  // only the port, and nothing in this path touches zen-direct.
   if (o.tcpPort) {
     out.push({
       type: 'vless',
       tag: 'relay-vless',
       listen: '0.0.0.0',
       listen_port: o.tcpPort,
+      users: [{ uuid: o.uuid, flow: '' }],
+      tls: {
+        enabled: true,
+        server_name: o.sni,
+        reality: {
+          enabled: true,
+          handshake: { server: o.sni, server_port: 443 },
+          private_key: o.privateKey,
+          short_id: [o.shortId],
+        },
+      },
+    });
+  }
+  if (o.directPort) {
+    out.push({
+      type: 'vless',
+      tag: 'relay-direct',
+      listen: '0.0.0.0',
+      listen_port: o.directPort,
       users: [{ uuid: o.uuid, flow: '' }],
       tls: {
         enabled: true,
@@ -57,7 +81,7 @@ function relayBuildInbounds(o) {
 }
 
 function relayInject(cfg, o) {
-  const tags = ['relay-vless', 'relay-tuic'];
+  const tags = ['relay-vless', 'relay-tuic', 'relay-direct'];
   cfg.inbounds = (cfg.inbounds || []).filter((i) => !tags.includes(i.tag));
   const add = relayBuildInbounds(o);
   if (!add.length) return cfg;
@@ -70,7 +94,15 @@ function relayInject(cfg, o) {
     if (Array.isArray(ib)) return !ib.some((t) => added.includes(t));
     return true;
   });
+  // Both VLESS inbounds refuse private destinations; only the direct one is
+  // additionally pinned to the direct outbound.
   rules.unshift({ inbound: added, ip_is_private: true, action: 'reject' });
+  if (added.includes('relay-direct')) {
+    if (!(cfg.outbounds || []).some((o2) => o2.tag === 'direct')) {
+      cfg.outbounds = [{ type: 'direct', tag: 'direct' }, ...(cfg.outbounds || [])];
+    }
+    rules.push({ inbound: ['relay-direct'], outbound: 'direct' });
+  }
   cfg.route.rules = rules;
   return cfg;
 }
@@ -172,7 +204,9 @@ function createRelay(ctx) {
 
   const tcpPort = relayInt(env.RELAY_TCP_PORT);
   const udpPort = relayInt(env.RELAY_UDP_PORT);
-  const enabled = !!(tcpPort || udpPort);
+  // Second VLESS node on its own port, egressing via the host's own IP.
+  const directPort = relayInt(env.RELAY_DIRECT_PORT);
+  const enabled = !!(tcpPort || udpPort || directPort);
   const sni = String(env.RELAY_SNI || 'www.microsoft.com');
   const tuicSni = String(env.RELAY_TUIC_SNI || sni);
   const credFile = path.join(LOG_DIR, 'relay.json');
@@ -181,7 +215,7 @@ function createRelay(ctx) {
 
   let creds = null;
 
-  state.relay = { enabled, tcpPort, udpPort, error: '', egressFallback: false };
+  state.relay = { enabled, tcpPort, udpPort, directPort, error: '', egressFallback: false };
 
   function publicHost() {
     const explicit = String(env.RELAY_HOST || '').trim();
@@ -328,8 +362,9 @@ function createRelay(ctx) {
   async function publishLinks() {
     if (!enabled) {
       await linksPut('relay', [
-        '# relay disabled: set RELAY_TCP_PORT and/or RELAY_UDP_PORT',
+        '# relay disabled: set RELAY_TCP_PORT / RELAY_DIRECT_PORT / RELAY_UDP_PORT',
         '[vless-reality] disabled',
+        '[vless-direct] disabled',
         '[tuic] disabled',
       ], 'relay client links (vless-reality, tuic)');
       return;
@@ -346,6 +381,7 @@ function createRelay(ctx) {
       await linksPut('relay', [
         `# links unavailable: ${e.message}`,
         '[vless-reality] pending',
+        '[vless-direct] pending',
         '[tuic] pending',
       ], 'relay client links (vless-reality, tuic)');
     }
@@ -361,7 +397,7 @@ function createRelay(ctx) {
       await probeTools();
       const c = await loadCreds();
       const cp = certPaths();
-      const o = { tcpPort: 0, udpPort: 0, ...c, sni, tuicSni, certPath: cp.cert, keyPath: cp.key };
+      const o = { tcpPort: 0, udpPort: 0, directPort: 0, ...c, sni, tuicSni, certPath: cp.cert, keyPath: cp.key };
       const firstStart = !state.singbox || state.singbox.exited;
       const notes = [];
       // Per-inbound degrade: one failing inbound must never take the other down.
@@ -385,7 +421,16 @@ function createRelay(ctx) {
           o.udpPort = udpPort;
         }
       }
-      if (!o.tcpPort && !o.udpPort) throw new Error(notes.join('; ') || 'no usable relay port');
+      if (directPort) {
+        if ([PORT, ZEN_PORT, EGRESS_PORT, tcpPort, udpPort].includes(directPort)) {
+          notes.push(`RELAY_DIRECT_PORT ${directPort} conflicts with another port`);
+        } else if (firstStart && !(await canBindTcp(directPort))) {
+          notes.push(`direct port ${directPort} is busy`);
+        } else {
+          o.directPort = directPort;
+        }
+      }
+      if (!o.tcpPort && !o.udpPort && !o.directPort) throw new Error(notes.join('; ') || 'no usable relay port');
       const before = await fsp.readFile(cfgPath, 'utf8');
       const cfg = JSON.parse(before);
       relayInject(cfg, o);
@@ -399,7 +444,7 @@ function createRelay(ctx) {
         throw new Error(`sing-box check failed (${code})`);
       }
       state.relay.error = notes.join('; ');
-      log(`relay ready tcp=${o.tcpPort || 0} udp=${o.udpPort || 0}${state.relay.error ? ` note=${state.relay.error}` : ''}`);
+      log(`relay ready vpngate=${o.tcpPort || 0} direct=${o.directPort || 0} tuic=${o.udpPort || 0}${state.relay.error ? ` note=${state.relay.error}` : ''}`);
       await persistLinks();
     } catch (e) {
       state.relay.error = e.message;
@@ -426,6 +471,11 @@ function createRelay(ctx) {
         lines.push(`[vless-reality] ${v.tcp.link}`);
       } else {
         lines.push('[vless-reality] disabled');
+      }
+      if (v.direct && v.direct.link) {
+        lines.push(`[vless-direct] ${v.direct.link}`);
+      } else {
+        lines.push('[vless-direct] disabled');
       }
       if (v.udp && v.udp.link) {
         lines.push(`[tuic] ${v.udp.link}`);
@@ -461,21 +511,28 @@ function createRelay(ctx) {
     }
   }
 
+  function realityLink(c, host, port, tag) {
+    return `vless://${c.uuid}@${host}:${port}?encryption=none&security=reality&sni=${encodeURIComponent(sni)}&fp=chrome&pbk=${encodeURIComponent(c.publicKey || '')}&sid=${c.shortId || ''}&type=tcp&headerType=none#${encodeURIComponent(tag)}`;
+  }
+
   function view() {
     const host = publicHost();
     const tcpPub = relayInt(env.RELAY_TCP_PUBLIC_PORT) || tcpPort;
     const udpPub = relayInt(env.RELAY_UDP_PUBLIC_PORT) || udpPort;
+    const dirPub = relayInt(env.RELAY_DIRECT_PUBLIC_PORT) || directPort;
     const c = creds || {};
-    const vless = tcpPort && c.uuid
-      ? `vless://${c.uuid}@${host}:${tcpPub}?encryption=none&security=reality&sni=${encodeURIComponent(sni)}&fp=chrome&pbk=${encodeURIComponent(c.publicKey || '')}&sid=${c.shortId || ''}&type=tcp&headerType=none#${encodeURIComponent('vpngate-relay')}`
-      : '';
+    // Two VLESS nodes sharing one credential pair; only the port and the egress
+    // differ, so a client switches by pasting the other link.
+    const vless = tcpPort && c.uuid ? realityLink(c, host, tcpPub, 'vpngate-relay') : '';
+    const vlessDirect = directPort && c.uuid ? realityLink(c, host, dirPub, 'vpngate-relay-direct') : '';
     const tuic = udpPort && c.uuid
       ? `tuic://${c.uuid}:${encodeURIComponent(c.tuicPassword || '')}@${host}:${udpPub}?congestion_control=bbr&alpn=h3&sni=${encodeURIComponent(tuicSni)}&allow_insecure=1#${encodeURIComponent('vpngate-relay-tuic')}`
       : '';
     return {
       enabled,
       host,
-      tcp: tcpPort ? { port: tcpPort, publicPort: tcpPub, uuid: c.uuid, publicKey: c.publicKey, shortId: c.shortId, sni, link: vless } : null,
+      tcp: tcpPort ? { port: tcpPort, publicPort: tcpPub, egress: 'vpngate', uuid: c.uuid, publicKey: c.publicKey, shortId: c.shortId, sni, link: vless } : null,
+      direct: directPort ? { port: directPort, publicPort: dirPub, egress: 'host', uuid: c.uuid, publicKey: c.publicKey, shortId: c.shortId, sni, link: vlessDirect } : null,
       udp: udpPort ? { port: udpPort, publicPort: udpPub, uuid: c.uuid, password: c.tuicPassword, sni: tuicSni, certSha256: certSha256(), link: tuic } : null,
       error: state.relay.error || '',
       createdAt: c.createdAt || '',

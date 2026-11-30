@@ -94,6 +94,46 @@ jobs:
           print('ok', sorted(tags))
           PY
 
+      - name: relay injects two VLESS nodes (vpngate + host direct)
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require('fs');
+          const src = fs.readFileSync('vpngate-relay/index.js', 'utf8');
+          const grab = (name) => {
+            const i = src.indexOf(`function ${name}(`);
+            if (i < 0) return null;
+            let d = 0;
+            for (let k = src.indexOf('{', i); k < src.length; k++) {
+              if (src[k] === '{') d++;
+              else if (src[k] === '}') { d--; if (d === 0) return src.slice(i, k + 1); }
+            }
+            return null;
+          };
+          const fns = ['relayBuildInbounds', 'relayInject'].map(grab).filter(Boolean);
+          if (fns.length !== 2) throw new Error('relay helpers missing');
+          const { relayInject } = new Function(`${fns.join('\n')}\nreturn { relayInject };`)();
+          const cfg = { inbounds: [{ type: 'mixed', tag: 'mixed-in', listen_port: 18080 }],
+                        outbounds: [], route: { final: 'vpngate-active' } };
+          relayInject(cfg, {
+            tcpPort: 23456, directPort: 23458, udpPort: 0,
+            uuid: '11111111-2222-3333-4444-555555555555',
+            privateKey: 'priv', publicKey: 'pub', shortId: 'abcd1234',
+            sni: 'www.microsoft.com', tuicSni: 'www.microsoft.com',
+            certPath: '/c', keyPath: '/k',
+          });
+          const tags = cfg.inbounds.map((i) => i.tag);
+          if (!tags.includes('relay-vless')) throw new Error('relay-vless missing: ' + tags);
+          if (!tags.includes('relay-direct')) throw new Error('relay-direct missing: ' + tags);
+          const rules = cfg.route.rules || [];
+          const pin = rules.find((r) => r.outbound === 'direct');
+          if (!pin) throw new Error('no rule pinning relay-direct to the direct outbound');
+          const ib = Array.isArray(pin.inbound) ? pin.inbound : [pin.inbound];
+          if (!ib.includes('relay-direct')) throw new Error('wrong inbound in direct rule: ' + JSON.stringify(ib));
+          if (cfg.route.final !== 'vpngate-active') throw new Error('route.final changed');
+          console.log('PASS inbounds=' + tags.join(',') + ' directRule=' + JSON.stringify(pin));
+          JS
+
   e2e-direct:
     runs-on: ubuntu-latest
     needs: config
@@ -113,6 +153,7 @@ jobs:
         env:
           RELAY_TEST_EGRESS: direct
           RELAY_TCP_PORT: '23456'
+          RELAY_DIRECT_PORT: '23458'
           RELAY_UDP_PORT: '23457'
           # RELAY_HOST deliberately unset: this job proves the public host is
           # learned from a real request instead of being configured.
@@ -176,6 +217,38 @@ jobs:
           echo "runner=$RUNNER_IP vless=$VLESS_IP tuic=$TUIC_IP"
           test "$VLESS_IP" = "$RUNNER_IP"
           test "$TUIC_IP" = "$RUNNER_IP"
+      - name: the second node egresses from the host, not the tunnel
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          r = json.load(open('relay.json'))
+          d = r['direct']
+          c = {
+            'log': {'level': 'warn'},
+            'inbounds': [{'type': 'mixed', 'tag': 'in', 'listen': '127.0.0.1', 'listen_port': 10805}],
+            'outbounds': [{
+              'type': 'vless', 'tag': 'out', 'server': '127.0.0.1', 'server_port': d['port'],
+              'uuid': d['uuid'],
+              'tls': {'enabled': True, 'server_name': d['sni'],
+                      'utls': {'enabled': True, 'fingerprint': 'chrome'},
+                      'reality': {'enabled': True, 'public_key': d['publicKey'], 'short_id': d['shortId']}},
+            }],
+            'route': {'final': 'out'},
+          }
+          json.dump(c, open('client-direct.json', 'w'), indent=2)
+          print('direct node port', d['port'])
+          PY
+          .zen-relay/assets/sing-box run -c client-direct.json > client-direct.out 2>&1 &
+          echo $! > client-direct.pid
+          sleep 3
+          RUNNER_IP=$(curl -s -m 15 https://api.ipify.org)
+          DIRECT_IP=$(curl -s -m 25 -x http://127.0.0.1:10805 https://api.ipify.org || true)
+          echo "runner=$RUNNER_IP direct_node=$DIRECT_IP"
+          # host egress: must equal the runner's own address
+          test -n "$DIRECT_IP"
+          test "$DIRECT_IP" = "$RUNNER_IP"
+
       - name: links are published to a dedicated directory
         run: |
           set -euo pipefail
@@ -191,6 +264,8 @@ jobs:
           test -f "$LINKS/relay.txt"
           echo "=== relay.txt ==="; cat "$LINKS/relay.txt"
           grep -q '^\[vless-reality\] vless://' "$LINKS/relay.txt"
+          grep -q '^\[vless-direct\] vless://' "$LINKS/relay.txt"
+          grep -q '#vpngate-relay-direct' "$LINKS/relay.txt"
           grep -q 'security=reality' "$LINKS/relay.txt"
           grep -q '^\[tuic\] tuic://' "$LINKS/relay.txt"
           grep -q '^\[tuic-cert-sha256\] [0-9a-f]\{64\}' "$LINKS/relay.txt"
@@ -209,7 +284,13 @@ jobs:
           assert r['linksFile'].endswith('links/relay.txt'), r['linksFile']
           assert r['tcp']['link'].startswith('vless://'), r.get('tcp')
           assert r['udp']['link'].startswith('tuic://'), r.get('udp')
-          print('api ok dir=', r['linksDir'])
+          # the second node: same credentials, different port, host egress
+          assert r['direct'], r
+          assert r['direct']['egress'] == 'host', r['direct']
+          assert r['direct']['publicPort'] != r['tcp']['publicPort'], r
+          assert r['direct']['link'].startswith('vless://'), r['direct']
+          assert '#vpngate-relay-direct' in r['direct']['link'], r['direct']['link']
+          print('api ok dir=', r['linksDir'], 'directPort=', r['direct']['publicPort'])
           PY
 
           # /links returns the same content without touching the filesystem

@@ -221,14 +221,12 @@ async function rotateVpngate(reason) {
   }
   // Keep any route rules other blocks added; only move the final outbound.
   cfg.route = { ...(cfg.route || {}), final: 'vpngate-active' };
+  // Leave every other block's rules alone. (An earlier version filtered out the
+  // cf-ws rule here, which deleted exactly the routing that made the tunnel
+  // work, and used String#includes on a value that may be an array.)
   const injectedInbounds = (cfg.inbounds || [])
     .map((i) => i.tag)
     .filter((t) => t && t !== 'mixed-in');
-  if (injectedInbounds.length) {
-    cfg.route.rules = [
-      ...(cfg.route.rules || []).filter((r) => !(r && r.inbound && r.inbound.includes && r.inbound.includes('cf-ws'))),
-    ];
-  }
   await fsp.writeFile(cfgPath, JSON.stringify(cfg, null, 2));
   if (injectedInbounds.length) log(`VPNGate rotate preserved inbounds: ${injectedInbounds.join(',')}`);
   if (state.singbox) {

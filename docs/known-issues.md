@@ -218,3 +218,14 @@ index.js**。CI 增加了静态二进制回归检查（任何带 PT_INTERP 的 E
 同时把 `vpngate-cf` / `*-tunnel` 模板改成**默认开启隧道**：选模板即意图，
 `CF_DISABLE=1` 才是关闭。此前要求额外 `CF_QUICK=1`，导致选了模板却没有
 `cloudflared` 二进制、也没有任何链接输出。
+
+## 12 VPNGate 换节点会擦掉 relay / cf 的入站（已修，2026.12.01.1）
+
+`rotateVpngate()` 原来会**整份重写 `sb.json`**，只写回 `mixed-in` 一个入站。
+于是每次 VPNGate 轮换，`relay-vless` / `relay-tuic` / `cf-ws` 全部消失，sing-box
+重启后只剩 egress——表现就是「隧道时好时坏」「TUIC 突然连不上」。
+
+现在改成打补丁：只替换 `vpngate-active` endpoint 与 `route.final`，其余入站、
+outbound、路由规则原样保留，并打印 `VPNGate rotate preserved inbounds: ...`。
+
+同时删掉了一段会在轮换时过滤 `cf-ws` 路由规则的代码——它删掉的正是让隧道能工作的那条规则。

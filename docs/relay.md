@@ -64,3 +64,21 @@ VLESS Reality 不受影响：`pbk` / `sid` / `sni` 是标准参数，sing-box �
 1. `config`：`node _build/relay-core.js --relay-selftest` → `sing-box check`，断言两个入站和私网规则。
 2. `e2e-direct`：`RELAY_TEST_EGRESS=direct`，客户端 sing-box 分别用 Reality 和 TUIC 连回环，断言出口 IP = runner IP。
 3. `e2e-vpngate`：真实 VPNGate 出口，断言出口 IP ≠ runner IP。
+
+## 两个 VLESS 节点：VPNGate 与宿主直连
+
+同一个 sing-box 进程里跑两个 VLESS Reality 入站，凭据相同、端口不同、出口不同：
+
+| 标签 | 环境变量 | 出口 | 链接行 |
+|---|---|---|---|
+| `relay-vless` | `RELAY_TCP_PORT` | `route.final` → `vpngate-active` | `[vless-reality]` |
+| `relay-direct` | `RELAY_DIRECT_PORT` | 规则 `outbound: direct`（宿主自己的 IP） | `[vless-direct]` |
+
+- 客户端只需换端口就能切换出口，UUID / 公钥 / shortId 完全一致。
+- `relay-direct` 用一个 `route.rules` 条目钉死在 `direct` outbound 上，不碰 `zen-direct`，
+  所以主网关依旧只走 VPNGate。
+- 两者都会拒绝私有地址（`ip_is_private: true → reject`），避免被当成内网跳板。
+- `RELAY_DIRECT_PORT` 与 `PORT` / `ZEN_PORT` / `EGRESS_PORT` / 其它 relay 端口冲突时该入站自动降级，
+  并在 `/status` 的 `relay.error` 里说明原因。
+
+端口对外映射不同时，用 `RELAY_DIRECT_PUBLIC_PORT` 单独指定对外端口。
