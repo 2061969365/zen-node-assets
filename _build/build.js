@@ -7,15 +7,15 @@ const core = fs.readFileSync(path.join(__dirname, 'core.js'), 'utf8');
 const update = fs.readFileSync(path.join(__dirname, 'update.block.js'), 'utf8');
 
 const targets = [
-  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.01.3' },
-  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js'], version: '2026.12.01.3' },
+  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.01.4' },
+  { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js'], version: '2026.12.01.4' },
   {
     template: 'vpngate-relay',
     nodeId: 'vpngate-relay-1',
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['links.js', 'curlfix.js', 'relay-core.js', 'relay.block.js'],
-    version: '2026.12.01.3',
+    version: '2026.12.01.4',
   },
   {
     template: 'vpngate-cf',
@@ -23,12 +23,12 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     extras: ['links.js', 'curlfix.js', 'cf.block.js'],
-    version: '2026.12.01.3',
+    version: '2026.12.01.4',
   },
   // Node-side tunnel templates: expose the node's OWN port through cloudflared.
   // For hosts that hand out an internal PORT only (no reachable inbound port).
-  { template: 'warp-tunnel', nodeId: 'warp-tunnel-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js', 'cftunnel.js'], version: '2026.12.01.3' },
-  { template: 'vpngate-tunnel', nodeId: 'vpngate-tunnel-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js', 'cftunnel.js'], version: '2026.12.01.3' },
+  { template: 'warp-tunnel', nodeId: 'warp-tunnel-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js', 'cftunnel.js'], version: '2026.12.01.4' },
+  { template: 'vpngate-tunnel', nodeId: 'vpngate-tunnel-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js', 'cftunnel.js'], version: '2026.12.01.4' },
 ];
 
 for (const t of targets) {

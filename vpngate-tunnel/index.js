@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-tunnel
- * Version:  2026.12.01.3
+ * Version:  2026.12.01.4
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-tunnel';
-const VERSION = '2026.12.01.3';
+const VERSION = '2026.12.01.4';
 const DEFAULT_NODE_ID = 'vpngate-tunnel-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';

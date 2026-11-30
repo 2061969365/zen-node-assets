@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.12.01.3
+ * Version:  2026.12.01.4
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.12.01.3';
+const VERSION = '2026.12.01.4';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2612,6 +2612,18 @@ async function cfWaitUrl(timeoutMs) {
 // windowMs so a dead URL is restarted instead of advertised.
 // Raw TLS on purpose: the node's http client honours HTTP(S)_PROXY, which on a
 // restricted host answers for the tunnel instead of the tunnel answering.
+
+// A quick tunnel prints its hostname before the edge routes to it, and the
+// distinction matters: Cloudflare answers an unrouted host with 404 + empty body.
+//
+// This tunnel only forwards to the sing-box WS inbound (CF_WS_PORT), so /healthz
+// does NOT exist on it -- probing that path can never succeed, which is what made
+// a healthy tunnel look unreachable after a restart.
+//
+// Readiness rule: the edge must stop answering "no route". A 400/426/101 on the
+// WS path means the request reached sing-box (it rejects a plain GET without an
+// Upgrade header) -- that is the proof we want. An empty 404 or a 530/1033 means
+// the edge still has no route.
 function cfRawGet(host, pathname, timeoutMs) {
   return new Promise((resolve, reject) => {
     let done = false;
@@ -2632,37 +2644,45 @@ function cfRawGet(host, pathname, timeoutMs) {
     sock.on('end', () => {
       const m = buf.match(/^HTTP\/1\.[01] (\d{3})/i);
       const at = buf.indexOf('\r\n\r\n');
-      finish(null, { status: m ? Number(m[1]) : 0, body: at >= 0 ? buf.slice(at + 4) : '' });
+      const hdr = at >= 0 ? buf.slice(0, at) : buf;
+      finish(null, {
+        status: m ? Number(m[1]) : 0,
+        body: at >= 0 ? buf.slice(at + 4) : '',
+        hdr,
+      });
     });
     sock.on('timeout', () => finish(new Error('probe timeout')));
     sock.on('error', (e) => finish(e));
   });
 }
 
-// A quick tunnel prints its hostname before the edge routes to it. Cloudflare
-// answers an unrouted host with 404 / empty body, so "2xx-4xx" is not proof --
-// that mistake published dead URLs. Only the node's own answer counts.
+// Did the edge actually deliver this request to our origin?
+function cfReachedOrigin(r) {
+  if (!r) return false;
+  const hdr = String(r.hdr || '');
+  // Cloudflare's own error pages carry the marker; an origin response does not.
+  if (/Server:\s*cloudflare/i.test(hdr) && r.status === 404 && !String(r.body || '').trim()) return false;
+  if (r.status === 530 || /1033/.test(String(r.body || ''))) return false;
+  // sing-box rejects a bare GET on a WS route with 400/426 (or 101 on success).
+  if (r.status === 400 || r.status === 426 || r.status === 101) return true;
+  // Any other non-edge answer is good enough; an empty 404 never is.
+  if (r.status >= 200 && r.status < 500) return !(r.status === 404 && !String(r.body || '').trim());
+  return false;
+}
+
 async function cfProbeReachable(url, windowMs) {
   const host = String(url).replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const deadline = Date.now() + (windowMs || 150000);
   let last = 'no attempt';
   while (Date.now() < deadline) {
     try {
-      // /healthz is served by the node itself, before any WS upgrade.
-      const r = await cfRawGet(host, '/healthz', 10000);
-      if (r.status === 200 && /"ok"\s*:\s*true/.test(r.body)) {
-        // The WS path is what the client will actually use; make sure it is not
-        // a Cloudflare 404 either.
-        const ws = await cfRawGet(host, CF_WS_PATH, 10000).catch(() => null);
-        if (ws && ws.status === 404 && !String(ws.body || '').trim()) {
-          last = `ws path ${CF_WS_PATH} still unrouted`;
-        } else {
-          return true;
-        }
-      } else {
-        const unrouted = r.status === 404 && !String(r.body || '').trim();
-        last = `status ${r.status}${unrouted ? ' (edge not routed)' : ''}`;
+      const r = await cfRawGet(host, CF_WS_PATH, 10000);
+      if (cfReachedOrigin(r)) {
+        log(`cf tunnel reached origin (${CF_WS_PATH} -> ${r.status})`);
+        return true;
       }
+      const unrouted = r.status === 404 && !String(r.body || '').trim();
+      last = `status ${r.status}${unrouted ? ' (edge not routed)' : ''}`;
     } catch (e) {
       last = e.message;
     }
