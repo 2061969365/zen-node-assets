@@ -191,56 +191,6 @@ async function bootstrapEgress() {
 }
 
 
-// ---- 429 is a session quota, not a dead exit ---------------------------
-//
-// opencode.ai hands the free quota out per session, not per IP. Rotating the
-// VPN node on a 429 therefore burned 36 seconds re-downloading the CSV and
-// re-probing, only to come back with the same answer. Drop the stored session
-// so the gateway registers a fresh one and retry first; move the node only if
-// that keeps failing.
-const VPNGATE_429_SESSION_RETRY = Math.max(0, Number(env.VPNGATE_429_SESSION_RETRY == null ? 2 : env.VPNGATE_429_SESSION_RETRY));
-
-let vpngate429Streak = 0;
-
-function sessionFilePath() {
-  return path.join(LOG_DIR, 'shim_sessions.json');
-}
-
-async function dropGatewaySessions(reason) {
-  const p = sessionFilePath();
-  let removed = 0;
-  try {
-    const raw = await fsp.readFile(p, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && typeof data === 'object') {
-      removed = Object.keys(data).length;
-      // Keep a rolling record so a poisoned session is not silently reused
-      // after a restart; the archive is append-only and cheap.
-      try {
-        const ids = Object.values(data)
-          .map((v) => (v && v.ses) || '')
-          .filter(Boolean);
-        if (ids.length) {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [${reason}]\n${ids.join('\n')}\n`,
-          );
-        }
-      } catch {}
-    }
-  } catch {
-    // no file: nothing to drop
-  }
-  try {
-    await fsp.writeFile(p, '{}');
-  } catch (e) {
-    log('could not clear session file:', (e && e.message) || String(e));
-    return 0;
-  }
-  log(`dropped ${removed} gateway session(s) reason=${reason}`);
-  return removed;
-}
-
 async function rotateVpngate(reason) {
   const verifiedPath = VPNGATE_VERIFIED_PATH;
   if (!fs.existsSync(verifiedPath)) return false;
@@ -252,21 +202,9 @@ async function rotateVpngate(reason) {
   }
   if (!Array.isArray(nodes) || nodes.length === 0) return false;
 
-  if (reason === '429' && vpngate429Streak < VPNGATE_429_SESSION_RETRY) {
-    // Same exit, new session: this is what actually clears a free-quota 429.
-    vpngate429Streak++;
-    await dropGatewaySessions(`429 streak ${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY}`);
-    if (state.gateway && !state.gateway.exited) {
-      // The gateway holds the session in memory; restart so it re-registers.
-      state.gateway.stop();
-      state.gateway = null;
-      await sleep(1000);
-      startGateway(true);
-    }
-    log(`VPNGate 429: retrying on the same node with a fresh session (${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY})`);
-    return true;
-  }
-  if (reason === '429') vpngate429Streak = 0;
+  // Session retries are owned by the boot probe and the rotate path in core:
+  // they reset the session first and only call us when that is exhausted. Doing
+  // it here too meant two resets per 429 and a counter that never lined up.
 
   if (reason === '429' || reason === 'egress') {
     const cur = nodes[vpngateIdx % nodes.length];

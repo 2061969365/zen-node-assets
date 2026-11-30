@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.12.01.7
+ * Version:  2026.12.01.8
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.12.01.7';
+const VERSION = '2026.12.01.8';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -152,6 +152,10 @@ const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC ||
 const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
 const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
+// How many times a 429 may be answered with a fresh gateway session before the
+// egress is rotated. 429 is a per-session free-quota answer, so rotating first
+// burned a 30-60s pool walk for a condition that a new session clears.
+const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
@@ -874,6 +878,41 @@ async function verifyEgress(timeoutMs = 30000) {
   return false;
 }
 
+// Drop the stored gateway session so the next request registers a new one.
+// opencode.ai's free quota is attached to the session, not the exit IP, which is
+// why a 429 survived a full node rotation.
+async function resetGatewaySession() {
+  const p = path.join(LOG_DIR, 'shim_sessions.json');
+  let count = 0;
+  try {
+    const raw = await fsp.readFile(p, 'utf8');
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object') {
+      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
+      count = ids.length;
+      if (ids.length) {
+        // Keep a record: a reused poisoned session must be diagnosable later.
+        try {
+          await fsp.appendFile(
+            path.join(LOG_DIR, 'poison_archive.txt'),
+            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
+          );
+        } catch {}
+      }
+    }
+  } catch {}
+  await fsp.writeFile(p, '{}');
+  // The gateway keeps the session in memory, so restart it to force a re-register.
+  if (state.gateway && !state.gateway.exited) {
+    try { await state.gateway.stop(); } catch {}
+    state.gateway = null;
+    await sleep(500);
+    startGateway(EGRESS_MODE === 'auto');
+  }
+  log(`gateway session reset (${count} dropped)`);
+  return count;
+}
+
 function startGateway(useProxy) {
   try { fs.chmodSync(ZEN_DIRECT_PATH, 0o755); } catch {}
   const gatewayRunId = crypto.randomUUID();
@@ -965,6 +1004,7 @@ async function startAll() {
       let bootOk = false;
       let bootFails = 0;
       let bootRotations = 0;
+      let sessionResets = 0;
       for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
         let r = null;
         try {
@@ -981,6 +1021,20 @@ async function startAll() {
         bootFails++;
         log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
         if (attempt >= BOOT_PROBE_TRIES) break;
+        // A 429 is a per-session free-quota answer, so the first reaction must
+        // be a fresh session on the same exit -- not a 30-60s node rotation
+        // that lands on an equally exhausted node. Only rotate once the session
+        // retries are spent.
+        if (code === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+          sessionResets++;
+          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
+          try {
+            await resetGatewaySession();
+          } catch (e) {
+            log('session reset failed:', (e && e.message) || String(e));
+          }
+          continue;
+        }
         const canRotate = code === 429
           && bootFails >= BOOT_PROBE_ROTATE_MIN
           && bootRotations < BOOT_PROBE_MAX_ROTATE;
@@ -1978,56 +2032,6 @@ async function bootstrapEgress() {
 }
 
 
-// ---- 429 is a session quota, not a dead exit ---------------------------
-//
-// opencode.ai hands the free quota out per session, not per IP. Rotating the
-// VPN node on a 429 therefore burned 36 seconds re-downloading the CSV and
-// re-probing, only to come back with the same answer. Drop the stored session
-// so the gateway registers a fresh one and retry first; move the node only if
-// that keeps failing.
-const VPNGATE_429_SESSION_RETRY = Math.max(0, Number(env.VPNGATE_429_SESSION_RETRY == null ? 2 : env.VPNGATE_429_SESSION_RETRY));
-
-let vpngate429Streak = 0;
-
-function sessionFilePath() {
-  return path.join(LOG_DIR, 'shim_sessions.json');
-}
-
-async function dropGatewaySessions(reason) {
-  const p = sessionFilePath();
-  let removed = 0;
-  try {
-    const raw = await fsp.readFile(p, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && typeof data === 'object') {
-      removed = Object.keys(data).length;
-      // Keep a rolling record so a poisoned session is not silently reused
-      // after a restart; the archive is append-only and cheap.
-      try {
-        const ids = Object.values(data)
-          .map((v) => (v && v.ses) || '')
-          .filter(Boolean);
-        if (ids.length) {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [${reason}]\n${ids.join('\n')}\n`,
-          );
-        }
-      } catch {}
-    }
-  } catch {
-    // no file: nothing to drop
-  }
-  try {
-    await fsp.writeFile(p, '{}');
-  } catch (e) {
-    log('could not clear session file:', (e && e.message) || String(e));
-    return 0;
-  }
-  log(`dropped ${removed} gateway session(s) reason=${reason}`);
-  return removed;
-}
-
 async function rotateVpngate(reason) {
   const verifiedPath = VPNGATE_VERIFIED_PATH;
   if (!fs.existsSync(verifiedPath)) return false;
@@ -2039,21 +2043,9 @@ async function rotateVpngate(reason) {
   }
   if (!Array.isArray(nodes) || nodes.length === 0) return false;
 
-  if (reason === '429' && vpngate429Streak < VPNGATE_429_SESSION_RETRY) {
-    // Same exit, new session: this is what actually clears a free-quota 429.
-    vpngate429Streak++;
-    await dropGatewaySessions(`429 streak ${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY}`);
-    if (state.gateway && !state.gateway.exited) {
-      // The gateway holds the session in memory; restart so it re-registers.
-      state.gateway.stop();
-      state.gateway = null;
-      await sleep(1000);
-      startGateway(true);
-    }
-    log(`VPNGate 429: retrying on the same node with a fresh session (${vpngate429Streak}/${VPNGATE_429_SESSION_RETRY})`);
-    return true;
-  }
-  if (reason === '429') vpngate429Streak = 0;
+  // Session retries are owned by the boot probe and the rotate path in core:
+  // they reset the session first and only call us when that is exhausted. Doing
+  // it here too meant two resets per 429 and a counter that never lined up.
 
   if (reason === '429' || reason === 'egress') {
     const cur = nodes[vpngateIdx % nodes.length];

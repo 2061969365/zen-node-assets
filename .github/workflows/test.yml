@@ -59,6 +59,7 @@ jobs:
           # Concatenated blocks only fail at runtime with "X is not defined";
           # that is how CF_WS_DIRECT_PATH reached a live host.
           node scripts/check-undefined.js "${{ matrix.template }}/index.js"
+          node scripts/check-session-reset.js "${{ matrix.template }}/index.js"
       - name: vpngate probe budget and 429 handling
         run: |
           set -euo pipefail
