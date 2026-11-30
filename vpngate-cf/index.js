@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.11.30.5
+ * Version:  2026.11.30.6
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.11.30.5';
+const VERSION = '2026.11.30.6';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2325,10 +2325,15 @@ function cfInt(v) {
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 0;
 }
 
-const CF_ENABLED = String(env.CF_ENABLE || '').toLowerCase() === '1'
-  || String(env.CF_QUICK || '').toLowerCase() === '1'
-  || !!env.CF_TUNNEL_TOKEN;
-const CF_QUICK = !env.CF_TUNNEL_TOKEN && String(env.CF_QUICK || '0').toLowerCase() === '1';
+// This template exists to publish a cloudflared tunnel, so the tunnel is ON by
+// default. Requiring CF_QUICK=1 on top of choosing the vpngate-cf template made
+// the shipped binary never download and no link ever appear. Opt out with
+// CF_DISABLE=1; a token or CF_QUICK=1 still selects the mode explicitly.
+const CF_OFF = String(env.CF_DISABLE || '').toLowerCase() === '1'
+  || String(env.CF_ENABLE || '').toLowerCase() === '0';
+const CF_ENABLED = !CF_OFF;
+const CF_QUICK = !env.CF_TUNNEL_TOKEN
+  && String(env.CF_QUICK || '1').toLowerCase() === '1';
 const CF_WS_PORT = cfInt(env.CF_WS_PORT) || 18090;
 const CF_WS_PATH = String(env.CF_WS_PATH || '/ws');
 const CF_HOSTNAME = String(env.CF_HOSTNAME || '').trim();

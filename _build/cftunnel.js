@@ -20,8 +20,11 @@ function cfxInt(v) {
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 0;
 }
 
+// Same reasoning as vpngate-cf: the template is named *-tunnel, so a tunnel is
+// the point. Default ON; CF_DISABLE=1 opts out, CF_TUNNEL_TOKEN switches to a
+// named tunnel with a fixed hostname.
 const CFX_ENABLED = String(env.CF_DISABLE || '') !== '1'
-  && (String(env.CF_QUICK || '') === '1' || !!env.CF_TUNNEL_TOKEN);
+  && String(env.CF_ENABLE || '') !== '0';
 const CFX_QUICK = !env.CF_TUNNEL_TOKEN;
 const CFX_TARGET_PORT = cfxInt(env.CF_TARGET_PORT) || PORT;
 const CFX_HOSTNAME = String(env.CF_HOSTNAME || '').trim();

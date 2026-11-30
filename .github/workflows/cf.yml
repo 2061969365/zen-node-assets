@@ -24,9 +24,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: start node (quick tunnel, direct egress)
+      - name: start node (tunnel must be ON without any CF env)
         env:
-          CF_QUICK: '1'
+          # CF_QUICK deliberately unset: choosing vpngate-cf must be enough.
           RELAY_TEST_EGRESS: direct
           CF_WS_PORT: '18090'
           PORT: '18080'

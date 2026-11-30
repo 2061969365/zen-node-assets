@@ -30,7 +30,7 @@ jobs:
 
       - name: start node (quick tunnel exposing its own PORT)
         env:
-          CF_QUICK: '1'
+          # CF_QUICK intentionally unset: the template itself must enable it.
           EGRESS_MODE: direct
           PORT: '18080'
           ZEN_PORT: '18081'
@@ -222,7 +222,7 @@ jobs:
 
       - name: start node (warp core + quick tunnel)
         env:
-          CF_QUICK: '1'
+          # CF_QUICK intentionally unset: the template itself must enable it.
           PORT: '18080'
           ZEN_PORT: '18081'
           EGRESS_PORT: '18082'

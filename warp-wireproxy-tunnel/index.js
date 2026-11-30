@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy-tunnel
- * Version:  2026.11.30.5
+ * Version:  2026.11.30.6
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy-tunnel';
-const VERSION = '2026.11.30.5';
+const VERSION = '2026.11.30.6';
 const DEFAULT_NODE_ID = 'warp-wireproxy-tunnel-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2103,8 +2103,11 @@ function cfxInt(v) {
   return Number.isInteger(n) && n > 0 && n < 65536 ? n : 0;
 }
 
+// Same reasoning as vpngate-cf: the template is named *-tunnel, so a tunnel is
+// the point. Default ON; CF_DISABLE=1 opts out, CF_TUNNEL_TOKEN switches to a
+// named tunnel with a fixed hostname.
 const CFX_ENABLED = String(env.CF_DISABLE || '') !== '1'
-  && (String(env.CF_QUICK || '') === '1' || !!env.CF_TUNNEL_TOKEN);
+  && String(env.CF_ENABLE || '') !== '0';
 const CFX_QUICK = !env.CF_TUNNEL_TOKEN;
 const CFX_TARGET_PORT = cfxInt(env.CF_TARGET_PORT) || PORT;
 const CFX_HOSTNAME = String(env.CF_HOSTNAME || '').trim();
