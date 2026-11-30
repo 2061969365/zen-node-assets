@@ -175,3 +175,21 @@ index.js**。CI 增加了静态二进制回归检查（任何带 PT_INTERP 的 E
 - `/status` 现在包含 `mem`（Node RSS/heap + `proc` 的 smaps_rollup/CodeSpace +
   gateway/egress 子进程 RSS），`/status.egress.ip6` 是隧道 IPv6 回显，
   可直接观察内存和出口协议。
+
+## 10 VPNGate 池不会自己更新（已修，2026.11.30.4）
+
+旧行为：只有 `rotateVpngate()` 判定「池内全部烧完」才调用 `runVpngateSelect()` 重新拉 CSV 并全量重测。
+`ROTATE_INTERVAL_SEC` 走的是 `rotate()` → 在**旧池里换一个**，不会重新探测。结果是一台跑了几天
+的节点一直在用同一批早已劣化的免费节点。
+
+现在：
+
+- `VPNGATE_REFRESH_SEC`（默认 3600）：定时重新下载 CSV + 重测全部候选 + 换池。
+- `VPNGATE_REFRESH_MIN_AGE_SEC`（默认 1800）：当前出口比这个年轻就跳过本次刷新，避免把健壮的节点白拆。
+- `VPNGATE_REFRESH_MIN_POOL`（默认 1）：刷新后验证节点数低于此值则**保留旧池**，不降级。
+- 刷新期间若 `verifyEgress()` 失败，自动回滚 `sb.json` 并重启 sing-box，保证出口不中断。
+- 手动触发：`POST /_zen/node/v1/vpngate/refresh`；查看：`GET /_zen/node/v1/vpngate`。
+
+附带修掉一个真实缺陷：`probe_and_select_vpngate.py` 把结果写到硬编码的 `/tmp/verified_nodes.json`，
+而 `/tmp` 在容器重启后会被清空，导致重启后无池可轮换。现在选择完成后会复制到
+`<LOG_DIR>/verified_nodes.json`，轮换优先读这个路径。

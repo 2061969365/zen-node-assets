@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.11.30.3';
+const VERSION = '2026.11.30.4';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';

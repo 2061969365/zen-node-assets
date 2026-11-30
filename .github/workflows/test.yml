@@ -137,6 +137,16 @@ jobs:
           cat ".zen-${{ matrix.template }}/links/all.txt"
           curl -fsS -H "Authorization: Bearer test" \
             "http://127.0.0.1:$PORT/_zen/node/v1/links" > /tmp/links.json
+          echo "vpngate refresh surface"
+          case "${{ matrix.template }}" in
+            vpngate|vpngate-*)
+              curl -fsS -H "Authorization: Bearer test" \
+                "http://127.0.0.1:$PORT/_zen/node/v1/vpngate" > /tmp/vg.json
+              cat /tmp/vg.json
+              python3 -c "import json;d=json.load(open('/tmp/vg.json'));assert d['intervalSec']==3600,d;assert 'pool' in d,d;print('vpngate refresh ok',d['intervalSec'])"
+              grep -q 'verified_nodes.json' /tmp/vg.json
+              ;;
+          esac
           python3 -c "import json;d=json.load(open('/tmp/links.json'));assert 'node' in d['providers'],d;print('links ok',d['dir'])"
 
           echo "auth required"

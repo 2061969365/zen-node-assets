@@ -48,7 +48,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.11.30.3';
+const VERSION = '2026.11.30.4';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -1657,6 +1657,14 @@ const VPNGATE_MAX_CANDIDATES = Math.max(1, Number(env.VPNGATE_MAX_CANDIDATES || 
 const VPNGATE_CONCURRENCY = Math.max(1, Number(env.VPNGATE_CONCURRENCY || (PANEL_HOST ? 4 : 20)));
 const VPNGATE_PHASE1_CONCURRENCY = Math.max(1, Number(env.VPNGATE_PHASE1_CONCURRENCY || (PANEL_HOST ? 12 : 50)));
 const VPNGATE_KEEP_NODES = Math.max(1, Number(env.VPNGATE_KEEP_NODES || 3));
+// Full pool refresh: re-download the CSV and re-probe every candidate, instead
+// of only walking the previously verified list. 0 disables it.
+const VPNGATE_REFRESH_SEC = Math.max(0, Number(env.VPNGATE_REFRESH_SEC == null ? 3600 : env.VPNGATE_REFRESH_SEC));
+// Skip a refresh while the current node is this fresh and healthy, so a busy
+// pool does not get torn down for nothing.
+const VPNGATE_REFRESH_MIN_AGE_SEC = Math.max(0, Number(env.VPNGATE_REFRESH_MIN_AGE_SEC || 1800));
+// Pool size below which a refresh is forced regardless of age.
+const VPNGATE_REFRESH_MIN_POOL = Math.max(1, Number(env.VPNGATE_REFRESH_MIN_POOL || 1));
 
 let vpngatePreflightDone = false;
 let vpngateIdx = 0;
@@ -1715,6 +1723,11 @@ async function applyVpngateDns(outPath) {
   }
 }
 
+// The selector hardcodes /tmp/verified_nodes.json. /tmp is wiped on container
+// restart, which silently left the node with no pool to rotate through; move it
+// next to the rest of the node state.
+const VPNGATE_VERIFIED_PATH = path.join(LOG_DIR, 'verified_nodes.json');
+
 async function runVpngateSelect() {
   await preflightVpngate();
   const csvPath = path.join(LOG_DIR, 'vpngate.csv');
@@ -1746,6 +1759,11 @@ async function runVpngateSelect() {
   if (code !== 0) throw new Error(`vpngate select exited ${code}`);
   if (!fs.existsSync(outPath)) throw new Error('vpngate select produced no sb.json');
   await applyVpngateDns(outPath);
+  try {
+    await fsp.copyFile('/tmp/verified_nodes.json', VPNGATE_VERIFIED_PATH);
+  } catch (e) {
+    log('verified nodes shadow copy failed:', e.message);
+  }
   vpngateBurned.clear();
   vpngateIdx = 0;
   saveVpngateIdx();
@@ -1761,7 +1779,7 @@ async function bootstrapEgress() {
 }
 
 async function rotateVpngate(reason) {
-  const verifiedPath = '/tmp/verified_nodes.json';
+  const verifiedPath = VPNGATE_VERIFIED_PATH;
   if (!fs.existsSync(verifiedPath)) return false;
   let nodes;
   try {
@@ -1818,6 +1836,108 @@ async function rotateVpngate(reason) {
   return ok;
 }
 
+// Scheduled full refresh: fetch a new CSV and re-test every candidate, rather
+// than rotating inside an ageing pool. Failure never takes a working node down:
+// the current sb.json is only replaced when the new run verified at least
+// VPNGATE_REFRESH_MIN_POOL nodes.
+let vpngateRefreshing = false;
+let vpngateLastRefresh = 0;
+let vpngateRefreshTimer = null;
+
+function vpngatePoolSize() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(VPNGATE_VERIFIED_PATH, 'utf8'));
+    return Array.isArray(arr) ? arr.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function refreshVpngatePool(reason) {
+  if (vpngateRefreshing) return false;
+  vpngateRefreshing = true;
+  vpngateLastRefresh = Date.now();
+  const started = Date.now();
+  try {
+    log(`VPNGate pool refresh start (reason=${reason || 'schedule'}) pool=${vpngatePoolSize()}`);
+    const savedIdx = vpngateIdx;
+    const savedBurned = new Set(vpngateBurned);
+    // Keep the live config so a failed refresh cannot leave the node without an
+    // egress.
+    const cfgPath = path.join(LOG_DIR, 'sb.json');
+    let backup = null;
+    try { backup = await fsp.readFile(cfgPath, 'utf8'); } catch {}
+
+    await runVpngateSelect();
+    const pool = vpngatePoolSize();
+    if (pool < VPNGATE_REFRESH_MIN_POOL) {
+      log(`VPNGate refresh produced only ${pool} verified node(s), keeping the current pool`);
+      if (backup != null) {
+        try { await fsp.writeFile(cfgPath, backup); } catch {}
+      }
+      vpngateIdx = savedIdx;
+      vpngateBurned = savedBurned;
+      saveVpngateIdx();
+      return false;
+    }
+
+    if (!(await verifyEgress(60000))) {
+      log('VPNGate refresh: new pool failed the egress check, restoring the previous config');
+      if (backup != null) {
+        try { await fsp.writeFile(cfgPath, backup); } catch {}
+        await applyVpngateDns(cfgPath);
+      }
+      vpngateIdx = savedIdx;
+      vpngateBurned = savedBurned;
+      saveVpngateIdx();
+      if (state.singbox) {
+        await state.singbox.stop();
+        state.singbox = null;
+      }
+      await sleep(1000);
+      await startSingbox();
+      await waitTcp(EGRESS_PORT, 30000);
+      return false;
+    }
+
+    state.lastRotateAt = Date.now();
+    log(`VPNGate pool refreshed in ${Math.round((Date.now() - started) / 1000)}s pool=${pool} egress=${state.egress.ip || ''}`);
+    await linksPut('vpngate', [
+      `egress=${state.egress.ip || ''}`,
+      `pool=${pool}`,
+      `refreshed=${new Date().toISOString()}`,
+      `nodes=${JSON.stringify((JSON.parse(await fsp.readFile(VPNGATE_VERIFIED_PATH, 'utf8')) || [])
+        .map((n) => `${n.server}:${n.server_port}`))}`,
+    ], 'vpngate verified pool').catch(() => {});
+    return true;
+  } catch (e) {
+    log('VPNGate pool refresh failed:', e.message);
+    return false;
+  } finally {
+    vpngateRefreshing = false;
+  }
+}
+
+function startVpngateRefreshTimer() {
+  if (VPNGATE_REFRESH_SEC <= 0 || vpngateRefreshTimer) return;
+  vpngateLastRefresh = Date.now();
+  vpngateRefreshTimer = setInterval(async () => {
+    if (state.phase !== 'running') return;
+    if (state.rotateInFlight || bootstrapInFlight) return;
+    if (Date.now() - vpngateLastRefresh < VPNGATE_REFRESH_SEC * 1000) return;
+    const age = state.lastRotateAt ? (Date.now() - state.lastRotateAt) / 1000 : Infinity;
+    if (age < VPNGATE_REFRESH_MIN_AGE_SEC) {
+      log(`VPNGate refresh deferred: current node only ${Math.round(age)}s old`);
+      vpngateLastRefresh = Date.now();
+      return;
+    }
+    await refreshVpngatePool('schedule');
+  }, 60000);
+  if (vpngateRefreshTimer.unref) vpngateRefreshTimer.unref();
+  log(`VPNGate pool refresh every ${VPNGATE_REFRESH_SEC}s (min age ${VPNGATE_REFRESH_MIN_AGE_SEC}s)`);
+}
+
+
 async function rotateEgress(reason) {
   const ok = await rotateVpngate(reason);
   if (ok) return;
@@ -1828,6 +1948,56 @@ async function rotateEgress(reason) {
   await startSingbox();
   if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen after reselect');
 }
+
+// ---- scheduled pool refresh wiring --------------------------------------
+
+// Start the timer only after the first successful bootstrap, so a slow host is
+// not asked to re-probe while it is still bringing the first pool up.
+const _vpngateStartAll = startAll;
+startAll = async function () {
+  const r = await _vpngateStartAll();
+  startVpngateRefreshTimer();
+  return r;
+};
+
+const _vpngateHandleControl = handleControl;
+handleControl = async function (req, res, u) {
+  const p = u.pathname.slice('/_zen/node/v1'.length) || '/';
+  if (p === '/vpngate' || p.startsWith('/vpngate/')) {
+    if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
+    if (req.method === 'POST' && p === '/vpngate/refresh') {
+      json(res, 202, { refreshing: true, pool: vpngatePoolSize(), intervalSec: VPNGATE_REFRESH_SEC });
+      refreshVpngatePool('manual').catch((e) => log('manual refresh failed:', e.message));
+      return;
+    }
+    return json(res, 200, {
+      pool: vpngatePoolSize(),
+      index: vpngateIdx,
+      burned: [...vpngateBurned].length,
+      refreshing: vpngateRefreshing,
+      intervalSec: VPNGATE_REFRESH_SEC,
+      minAgeSec: VPNGATE_REFRESH_MIN_AGE_SEC,
+      lastRefresh: vpngateLastRefresh ? new Date(vpngateLastRefresh).toISOString() : '',
+      verifiedFile: VPNGATE_VERIFIED_PATH,
+      egress: state.egress.ip || '',
+    });
+  }
+  return _vpngateHandleControl(req, res, u);
+};
+
+const _vpngateStatus = status;
+status = async function () {
+  const s = await _vpngateStatus();
+  s.vpngate = {
+    pool: vpngatePoolSize(),
+    index: vpngateIdx,
+    burned: [...vpngateBurned].length,
+    refreshing: vpngateRefreshing,
+    intervalSec: VPNGATE_REFRESH_SEC,
+    lastRefresh: vpngateLastRefresh ? new Date(vpngateLastRefresh).toISOString() : '',
+  };
+  return s;
+};
 
 'use strict';
 
