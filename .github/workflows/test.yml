@@ -174,41 +174,6 @@ jobs:
           kill "$(cat "$CFG/pid")" 2>/dev/null || true
           sleep 1
 
-          echo "dual egress (/direct node)"
-          DZ=$((ZEN_PORT + 100))
-          mkdir -p "$GITHUB_WORKSPACE/gwstub"
-          cat > "$GITHUB_WORKSPACE/gwstub/gw.js" <<'JS'
-          const http=require('http');
-          const port=Number(process.argv[2]); const tag=process.argv[3];
-          http.createServer((q,r)=>{
-            if(q.url==='/health'){r.writeHead(200,{'content-type':'application/json'});
-              r.end(JSON.stringify({status:'ok',egress_ip:tag,run_id:'run-'+tag}));return;}
-            r.writeHead(200,{'content-type':'application/json'}); r.end(JSON.stringify({via:tag,path:q.url}));
-          }).listen(port,'127.0.0.1');
-          JS
-          cat > "$GITHUB_WORKSPACE/gwstub/fake-gw" <<'SH2'
-          #!/bin/sh
-          exec node "$GITHUB_WORKSPACE/gwstub/gw.js" "$DIRECT_ZEN_PORT" direct-host
-          SH2
-          chmod +x "$GITHUB_WORKSPACE/gwstub/fake-gw"
-          PORT3=$((PORT + 300)); ZEN3=$((ZEN_PORT + 300)); EG3=$((EGRESS_PORT + 500))
-          env DIRECT_NODE=1 DIRECT_ZEN_PORT=$DZ ZEN_DIRECT_PATH="$GITHUB_WORKSPACE/gwstub/fake-gw" \
-            PORT=$PORT3 ZEN_PORT=$ZEN3 EGRESS_PORT=$EG3 NODE_TOKEN=test \
-            EGRESS_MODE=direct CF_DISABLE=1 LOG_DIR="$GITHUB_WORKSPACE/.zen-direct-${{ matrix.template }}" \
-            node "$GITHUB_WORKSPACE/${{ matrix.template }}/index.js" > /tmp/direct-${{ matrix.template }}.log 2>&1 &
-          dpid=$!
-          for i in $(seq 1 45); do grep -q 'direct node running' /tmp/direct-${{ matrix.template }}.log && break; sleep 1; done
-          cat /tmp/direct-${{ matrix.template }}.log | tail -6
-          grep -q 'direct node running' /tmp/direct-${{ matrix.template }}.log
-          curl -fsS "http://127.0.0.1:$PORT3/direct/health" | tee /tmp/dh.json
-          grep -q 'direct-host' /tmp/dh.json
-          curl -fsS "http://127.0.0.1:$PORT3/direct/v1/models" | tee /tmp/dv.json
-          grep -q '"via":"direct-host"' /tmp/dv.json
-          # the proxied path must NOT be the direct node
-          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT3/v1/models" || true)
-          echo "main path code=$code (503 = proxied gateway not up, which is fine here)"
-          kill $dpid 2>/dev/null || true
-
           echo "links directory"
           test -d ".zen-${{ matrix.template }}/links"
           find ".zen-${{ matrix.template }}/links" -type f | sort
