@@ -33,7 +33,7 @@ jobs:
           path: |
             .zen-*/assets
             .zen-*/scripts
-          key: zenassets-v2026.11.27-${{ github.job }}
+          key: zenassets-v2026.12.02-${{ github.job }}
 
       - name: start node (quick tunnel exposing its own PORT)
         env:
@@ -232,7 +232,7 @@ jobs:
           path: |
             .zen-*/assets
             .zen-*/scripts
-          key: zenassets-v2026.11.27-${{ github.job }}
+          key: zenassets-v2026.12.02-${{ github.job }}
 
       - name: start node (warp core + quick tunnel)
         env:

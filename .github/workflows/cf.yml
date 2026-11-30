@@ -30,7 +30,7 @@ jobs:
           path: |
             .zen-*/assets
             .zen-*/scripts
-          key: zenassets-v2026.11.27-${{ github.job }}
+          key: zenassets-v2026.12.02-${{ github.job }}
       - name: start node (tunnel must be ON without any CF env)
         env:
           # CF_QUICK deliberately unset: choosing vpngate-cf must be enough.
@@ -124,7 +124,7 @@ jobs:
           path: |
             .zen-*/assets
             .zen-*/scripts
-          key: zenassets-v2026.11.27-${{ github.job }}
+          key: zenassets-v2026.12.02-${{ github.job }}
       - name: start node (quick tunnel, VPNGate egress)
         env:
           CURL_FIX_FORCE: '1'
@@ -202,7 +202,7 @@ jobs:
           path: |
             .zen-*/assets
             .zen-*/scripts
-          key: zenassets-v2026.11.27-${{ github.job }}
+          key: zenassets-v2026.12.02-${{ github.job }}
       - name: start node (quick tunnel, direct egress)
         env:
           CF_QUICK: '1'

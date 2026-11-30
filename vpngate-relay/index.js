@@ -52,7 +52,7 @@ const TEMPLATE = 'vpngate-relay';
 const VERSION = '2026.12.02.1';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
-const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
+const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
 
 // ---- config file ---------------------------------------------------------
 // Many panels give you SFTP but no way to set environment variables. Read a

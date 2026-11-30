@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02
 
 jobs:
   smoke:
@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/assets
-          key: assets-v2026.11.27-${{ matrix.assets }}
+          key: assets-v2026.12.02-${{ matrix.assets }}
       - name: assets
         run: |
           set -euo pipefail

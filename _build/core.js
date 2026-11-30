@@ -52,7 +52,7 @@ const TEMPLATE = '__TEMPLATE__';
 const VERSION = '__VERSION__';
 const DEFAULT_NODE_ID = '__NODE_ID__';
 const DEFAULT_ALLOW_FALLBACK = __ALLOW_FALLBACK__;
-const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
+const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
 
 // ---- config file ---------------------------------------------------------
 // Many panels give you SFTP but no way to set environment variables. Read a
