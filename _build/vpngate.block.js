@@ -122,12 +122,37 @@ async function runVpngateSelect() {
   log(`VPNGate nodes selected, idx=${vpngateIdx}`);
 }
 
+// Boot must not be decided by a single node. The selector's own probe uses the
+// gateway, but a node can die between selection and startup; walking the
+// verified pool costs seconds and avoids falling back to the host's real IP.
+const VPNGATE_BOOT_TRIES = Math.max(1, Number(env.VPNGATE_BOOT_TRIES || 0) || VPNGATE_KEEP_NODES);
+
 async function bootstrapEgress() {
   await runVpngateSelect();
   await sleep(5000);
-  await startSingbox();
-  if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen');
-  if (!(await verifyEgress(60000))) throw new Error('egress check failed');
+  let last = '';
+  for (let attempt = 1; attempt <= VPNGATE_BOOT_TRIES; attempt++) {
+    await startSingbox();
+    if (!(await waitTcp(EGRESS_PORT, 30000))) {
+      last = 'sing-box did not listen';
+      log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}`);
+      continue;
+    }
+    if (await verifyEgress(45000)) {
+      if (attempt > 1) log(`VPNGate boot ok on try ${attempt} egress=${state.egress.ip || ''}`);
+      return;
+    }
+    last = 'egress check failed';
+    const moved = await rotateVpngate('egress');
+    log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}, rotated=${moved}`);
+    if (!moved) {
+      // Pool exhausted: re-select rather than trying the same dead node again.
+      log('VPNGate pool exhausted during boot, re-selecting');
+      await runVpngateSelect();
+      await sleep(3000);
+    }
+  }
+  throw new Error(`egress check failed after ${VPNGATE_BOOT_TRIES} tries (${last})`);
 }
 
 async function rotateVpngate(reason) {

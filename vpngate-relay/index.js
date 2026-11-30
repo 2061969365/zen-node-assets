@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-relay
- * Version:  2026.11.27.16
+ * Version:  2026.11.30.5
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -32,6 +32,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -48,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-relay';
-const VERSION = '2026.11.30.4';
+const VERSION = '2026.11.30.5';
 const DEFAULT_NODE_ID = 'vpngate-relay-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -580,7 +581,62 @@ async function probeChat() {
   return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
 }
 
+// An HTTP proxy needs CONNECT for https targets; sending an absolute
+// https:// URL in a plain GET only ever works for http.
+function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      headers: { Host: `${host}:${port}` },
+      timeout: timeoutMs,
+    });
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`CONNECT ${res.statusCode}`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on('timeout', () => req.destroy(new Error('connect timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
+  return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
+    .then((socket) => new Promise((resolve, reject) => {
+      const u = new URL(targetUrl);
+      const req = https.request({
+        host: u.hostname,
+        port: 443,
+        method: 'GET',
+        path: u.pathname + (u.search || ''),
+        headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
+        timeout: timeoutMs,
+        // The tunnel is already established; reuse it instead of dialing out.
+        createConnection: () => socket,
+        agent: false,
+      }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    }));
+}
+
 function proxyHttpGet(proxyPort, targetUrl, timeoutMs = 10000) {
+  if (String(targetUrl).startsWith('https://')) {
+    return proxyHttpsGet(proxyPort, targetUrl, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
     const req = http.request({
@@ -683,10 +739,17 @@ async function stopEgress() {
   if (!state.singbox) state.egress.state = 'stopped';
 }
 
+// Plain http is blocked by an increasing number of paths (CF, campus proxies,
+// some VPN exits answer 502). Keep http first for speed, but the https variants
+// are what actually decides on a restricted host.
 const EGRESS_CHECK_URLS = [
   'http://api.ipify.org',
+  'https://api.ipify.org',
   'http://icanhazip.com',
+  'https://icanhazip.com',
   'http://checkip.amazonaws.com',
+  'https://checkip.amazonaws.com',
+  'https://ipinfo.io/ip',
   'http://ipinfo.io/ip',
 ];
 
@@ -815,8 +878,12 @@ async function startAll() {
       } catch (e) {
         state.lastError = e.message;
         log('egress failed:', e.message);
-        if (!ALLOW_DIRECT_FALLBACK) throw e;
-        log('falling back to direct egress');
+        if (!ALLOW_DIRECT_FALLBACK) {
+          log('egress failed and direct fallback is disabled; not exposing the host IP');
+          throw e;
+        }
+        log('falling back to direct egress (host IP; set ALLOW_DIRECT_FALLBACK=0 to forbid)');
+        state.egressFallbackToDirect = true;
         await stopEgress();
       }
     }
@@ -1170,6 +1237,7 @@ async function status() {
     mem: memInfo(),
     gateway,
     egress: state.egress,
+    egressFallbackToDirect: !!state.egressFallbackToDirect,
   };
 }
 
@@ -1770,12 +1838,37 @@ async function runVpngateSelect() {
   log(`VPNGate nodes selected, idx=${vpngateIdx}`);
 }
 
+// Boot must not be decided by a single node. The selector's own probe uses the
+// gateway, but a node can die between selection and startup; walking the
+// verified pool costs seconds and avoids falling back to the host's real IP.
+const VPNGATE_BOOT_TRIES = Math.max(1, Number(env.VPNGATE_BOOT_TRIES || 0) || VPNGATE_KEEP_NODES);
+
 async function bootstrapEgress() {
   await runVpngateSelect();
   await sleep(5000);
-  await startSingbox();
-  if (!(await waitTcp(EGRESS_PORT, 30000))) throw new Error('sing-box did not listen');
-  if (!(await verifyEgress(60000))) throw new Error('egress check failed');
+  let last = '';
+  for (let attempt = 1; attempt <= VPNGATE_BOOT_TRIES; attempt++) {
+    await startSingbox();
+    if (!(await waitTcp(EGRESS_PORT, 30000))) {
+      last = 'sing-box did not listen';
+      log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}`);
+      continue;
+    }
+    if (await verifyEgress(45000)) {
+      if (attempt > 1) log(`VPNGate boot ok on try ${attempt} egress=${state.egress.ip || ''}`);
+      return;
+    }
+    last = 'egress check failed';
+    const moved = await rotateVpngate('egress');
+    log(`VPNGate boot try ${attempt}/${VPNGATE_BOOT_TRIES}: ${last}, rotated=${moved}`);
+    if (!moved) {
+      // Pool exhausted: re-select rather than trying the same dead node again.
+      log('VPNGate pool exhausted during boot, re-selecting');
+      await runVpngateSelect();
+      await sleep(3000);
+    }
+  }
+  throw new Error(`egress check failed after ${VPNGATE_BOOT_TRIES} tries (${last})`);
 }
 
 async function rotateVpngate(reason) {

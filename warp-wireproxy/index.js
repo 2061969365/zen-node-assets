@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy
- * Version:  2026.11.27.16
+ * Version:  2026.11.30.5
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -32,6 +32,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -49,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.11.30.4';
+const VERSION = '2026.11.30.5';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -581,7 +582,62 @@ async function probeChat() {
   return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
 }
 
+// An HTTP proxy needs CONNECT for https targets; sending an absolute
+// https:// URL in a plain GET only ever works for http.
+function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${host}:${port}`,
+      headers: { Host: `${host}:${port}` },
+      timeout: timeoutMs,
+    });
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        reject(new Error(`CONNECT ${res.statusCode}`));
+        return;
+      }
+      resolve(socket);
+    });
+    req.on('timeout', () => req.destroy(new Error('connect timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
+  return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
+    .then((socket) => new Promise((resolve, reject) => {
+      const u = new URL(targetUrl);
+      const req = https.request({
+        host: u.hostname,
+        port: 443,
+        method: 'GET',
+        path: u.pathname + (u.search || ''),
+        headers: { Host: u.host, 'User-Agent': `zen-node/${VERSION}` },
+        timeout: timeoutMs,
+        // The tunnel is already established; reuse it instead of dialing out.
+        createConnection: () => socket,
+        agent: false,
+      }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      });
+      req.on('timeout', () => req.destroy(new Error('timeout')));
+      req.on('error', reject);
+      req.end();
+    }));
+}
+
 function proxyHttpGet(proxyPort, targetUrl, timeoutMs = 10000) {
+  if (String(targetUrl).startsWith('https://')) {
+    return proxyHttpsGet(proxyPort, targetUrl, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     const u = new URL(targetUrl);
     const req = http.request({

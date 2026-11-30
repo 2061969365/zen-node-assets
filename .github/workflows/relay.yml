@@ -228,6 +228,27 @@ jobs:
           grep -q '@learned\.example\.com:' "$LINKS/relay.txt"
           grep -q '^url=http://learned\.example\.com' "$LINKS/node.txt"
 
+      - name: bootstrap walks the whole verified pool
+        run: |
+          set -euo pipefail
+          curl -s -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/vpngate > vg.json
+          cat vg.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open('vg.json'))
+          assert d['pool'] >= 1, d
+          assert 'verifiedFile' in d and d['verifiedFile'].endswith('verified_nodes.json'), d
+          print('pool=', d['pool'], 'intervalSec=', d['intervalSec'])
+          PY
+          # a manual refresh must be accepted asynchronously
+          code=$(curl -s -o refresh.json -w '%{http_code}' -m 20 -X POST \
+            -H 'Authorization: Bearer testtoken' \
+            http://127.0.0.1:18080/_zen/node/v1/vpngate/refresh || true)
+          echo "refresh code=$code"; cat refresh.json
+          test "$code" = "202"
+          python3 -c "import json;r=json.load(open('refresh.json'));assert r['refreshing'] is True,r;print('refresh accepted')"
+
       - name: dump logs on failure
         if: failure()
         run: |

@@ -129,6 +129,37 @@ jobs:
           cat /tmp/status.json
           grep -q '"state":"running"' /tmp/status.json
 
+          echo "https egress probe path (CONNECT tunnel)"
+          node -e '
+          const http=require("http"), net=require("net"), https=require("https");
+          const proxy=http.createServer((q,r)=>{r.writeHead(400);r.end("CONNECT only");});
+          proxy.on("connect",(req,cl,sock)=>{
+            const [h,p]=req.url.split(":");
+            const up=net.connect(Number(p)||443,h,()=>{cl.write("HTTP/1.1 200 Connection Established\r\n\r\n");up.pipe(cl);cl.pipe(up);});
+            up.on("error",()=>cl.destroy());
+          });
+          proxy.listen(0,"127.0.0.1",async()=>{
+            const port=proxy.address().port;
+            const src=require("fs").readFileSync("${{ matrix.template }}/index.js","utf8");
+            const grab=(name)=>{const i=src.indexOf("function "+name+"(");if(i<0)return null;
+              let d=0,j=src.indexOf("{",i);for(let k=j;k<src.length;k++){if(src[k]==="{")d++;else if(src[k]==="}"){d--;if(d===0)return src.slice(i,k+1);}}return null;};
+            const fn=grab("proxyHttpsGet")||grab("httpsViaProxy");
+            if(!fn){console.log("no https proxy helper in this template (ok)");proxy.close();process.exit(0);}
+            const VERSION="ci";
+            const helper=new Function("http","https","net","VERSION",fn+";return "+fn.match(/function (\w+)/)[1]+";")(http,https,net,VERSION);
+            try{
+              const r = fn.includes("proxyHttpsGet")
+                ? await helper(port,"https://icanhazip.com",15000)
+                : await helper(port,"icanhazip.com","/",15000);
+              if(r.status!==200) throw new Error("status "+r.status);
+              const ip=String(r.body).trim().split(/\s+/)[0];
+              if(!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new Error("bad body "+r.body.slice(0,40));
+              console.log("https CONNECT probe ok ->",ip);
+            }catch(e){ console.error("https CONNECT probe FAILED:",e.message); proxy.close(); process.exit(1); }
+            proxy.close(); process.exit(0);
+          });
+          '
+
           echo "links directory"
           test -d ".zen-${{ matrix.template }}/links"
           find ".zen-${{ matrix.template }}/links" -type f | sort
