@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: vpngate-cf
- * Version:  2026.12.01.2
+ * Version:  2026.12.01.3
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -49,7 +49,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'vpngate-cf';
-const VERSION = '2026.12.01.2';
+const VERSION = '2026.12.01.3';
 const DEFAULT_NODE_ID = 'vpngate-cf-1';
 const DEFAULT_ALLOW_FALLBACK = true;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.11.27';
@@ -2461,6 +2461,8 @@ bootstrapEgress = async function () {
 
 'use strict';
 
+const tls = require('tls');
+
 // Crash-safety net: an escaped rejection must not take the whole node down
 // (panel restarts cost minutes). Log and keep serving.
 process.on('unhandledRejection', (err) => {
@@ -2608,23 +2610,59 @@ async function cfWaitUrl(timeoutMs) {
 // declare the tunnel ready once an origin response (200-499) comes back; 5xx
 // / timeouts are Cloudflare error pages and do NOT count. Give up after
 // windowMs so a dead URL is restarted instead of advertised.
+// Raw TLS on purpose: the node's http client honours HTTP(S)_PROXY, which on a
+// restricted host answers for the tunnel instead of the tunnel answering.
+function cfRawGet(host, pathname, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      if (err) reject(err); else resolve(val);
+    };
+    const sock = tls.connect({
+      host, port: 443, servername: host, ALPNProtocols: ['http/1.1'], timeout: timeoutMs,
+    }, () => {
+      sock.write(`GET ${pathname} HTTP/1.1\r\nHost: ${host}\r\n`
+        + 'User-Agent: zen-cf-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n');
+    });
+    let buf = '';
+    sock.on('data', (c) => { if (buf.length < 8192) buf += c; });
+    sock.on('end', () => {
+      const m = buf.match(/^HTTP\/1\.[01] (\d{3})/i);
+      const at = buf.indexOf('\r\n\r\n');
+      finish(null, { status: m ? Number(m[1]) : 0, body: at >= 0 ? buf.slice(at + 4) : '' });
+    });
+    sock.on('timeout', () => finish(new Error('probe timeout')));
+    sock.on('error', (e) => finish(e));
+  });
+}
+
+// A quick tunnel prints its hostname before the edge routes to it. Cloudflare
+// answers an unrouted host with 404 / empty body, so "2xx-4xx" is not proof --
+// that mistake published dead URLs. Only the node's own answer counts.
 async function cfProbeReachable(url, windowMs) {
-  const https = require('https');
-  const target = `${url.replace(/\/+$/, '')}${CF_WS_PATH}`;
+  const host = String(url).replace(/^https?:\/\//, '').replace(/\/+$/, '');
   const deadline = Date.now() + (windowMs || 150000);
   let last = 'no attempt';
   while (Date.now() < deadline) {
     try {
-      const status = await new Promise((resolve, reject) => {
-        const req = https.get(target, { timeout: 6000, headers: { 'User-Agent': 'zen-cf-probe' } }, (res) => {
-          res.resume();
-          resolve(res.statusCode || 0);
-        });
-        req.on('timeout', () => req.destroy(new Error('probe timeout')));
-        req.on('error', reject);
-      });
-      if (status >= 200 && status < 500) return true;
-      last = `status ${status}`;
+      // /healthz is served by the node itself, before any WS upgrade.
+      const r = await cfRawGet(host, '/healthz', 10000);
+      if (r.status === 200 && /"ok"\s*:\s*true/.test(r.body)) {
+        // The WS path is what the client will actually use; make sure it is not
+        // a Cloudflare 404 either.
+        const ws = await cfRawGet(host, CF_WS_PATH, 10000).catch(() => null);
+        if (ws && ws.status === 404 && !String(ws.body || '').trim()) {
+          last = `ws path ${CF_WS_PATH} still unrouted`;
+        } else {
+          return true;
+        }
+      } else {
+        const unrouted = r.status === 404 && !String(r.body || '').trim();
+        last = `status ${r.status}${unrouted ? ' (edge not routed)' : ''}`;
+      }
     } catch (e) {
       last = e.message;
     }
