@@ -121,6 +121,43 @@ function resolvePublicUrl() {
 }
 let PUBLIC_URL = resolvePublicUrl();
 
+// Host learning: a request that reaches us already carries the host the client
+// used, so the public address does not need to be configured by hand. Only an
+// explicit PUBLIC_URL wins over what we observe. Ignored for loopback and bare
+// IPs, which describe the panel's internal plumbing rather than the node.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]']);
+let learnedHost = '';
+
+function hostFromRequest(req) {
+  const raw = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
+  if (!raw) return '';
+  const host = raw.replace(/:\d+$/, '').toLowerCase();
+  if (!host || LOOPBACK_HOSTS.has(host)) return '';
+  if (/^[0-9.]+$/.test(host) || host.includes(':')) return ''; // bare IPv4/IPv6
+  return host;
+}
+
+// Templates override this to republish links once the host is known.
+let onPublicUrlLearned = null;
+
+// Adopt the observed host unless the operator pinned PUBLIC_URL.
+function learnHost(req) {
+  if (env.PUBLIC_URL || !req) return;
+  if (PUBLIC_URL) return;
+  const host = hostFromRequest(req);
+  if (!host || host === learnedHost) return;
+  learnedHost = host;
+  // Behind a TLS terminator the client spoke https even though we listen plain.
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  PUBLIC_URL = `${proto === 'https' || req.socket && req.socket.encrypted ? 'https' : 'http'}://${host}`;
+  log(`public url learned from request: ${PUBLIC_URL}`);
+  state.learnedPublicUrl = PUBLIC_URL;
+  if (typeof onPublicUrlLearned === 'function') {
+    try { onPublicUrlLearned(PUBLIC_URL); } catch (e) { log('public url hook failed:', e.message); }
+  }
+}
+
+
 const LOG_FILE = path.join(LOG_DIR, 'node.log');
 const ring = [];
 let logBytes = 0;
@@ -1306,6 +1343,7 @@ tick();setInterval(tick,5000);
 }
 
 const server = http.createServer((req, res) => {
+  learnHost(req);
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { json(res, 400, { error: 'bad url' }); return; }
   if (u.pathname === '/healthz') {

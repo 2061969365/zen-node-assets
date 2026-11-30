@@ -16,6 +16,7 @@ const relay = createRelay({
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
   TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
+  getPublicUrl: () => PUBLIC_URL,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the
@@ -59,6 +60,17 @@ if (relay.enabled) {
     }
     return _relayHandleControl(req, res, u);
   };
+
+  // The host may only become known when a real request arrives (no PUBLIC_URL,
+  // no RELAY_HOST). Republish then, so links never keep a loopback host.
+  onPublicUrlLearned = (function (prev) {
+    return function (url) {
+      relay.setPublicUrl();
+      if (typeof prev === 'function') {
+        try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+      }
+    };
+  })(onPublicUrlLearned);
 
   // Publish links at boot, not only once startAll reaches startSingbox: on a
   // host whose egress fails, startAll aborts before sing-box ever runs and the

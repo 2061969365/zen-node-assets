@@ -151,6 +151,21 @@ status = (function (orig) {
   };
 })(status);
 
+// The node address may only become known once a real request arrives.
+onPublicUrlLearned = (function (prev) {
+  return function (url) {
+    linksPut('node', [
+      `url=${url}`,
+      `healthz=${url}/healthz`,
+      `status=${url}/_zen/node/v1/status`,
+      `manifest=${url}/_zen/node/v1/manifest`,
+    ], 'node public address').catch((e) => log('links node update failed:', e.message));
+    if (typeof prev === 'function') {
+      try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+    }
+  };
+})(onPublicUrlLearned);
+
 startAll = (function (orig) {
   return async function () {
     // Publish the node's own address even when bootstrap fails: the links

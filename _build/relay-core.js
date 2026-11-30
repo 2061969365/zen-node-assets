@@ -166,6 +166,7 @@ function createRelay(ctx) {
   const {
     fs, fsp, path, crypto, net, dgram, env, LOG_DIR, log, runCommand, state,
     SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL, startSingbox,
+    getPublicUrl,
     TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
   } = ctx;
 
@@ -186,10 +187,18 @@ function createRelay(ctx) {
     const explicit = String(env.RELAY_HOST || '').trim();
     if (explicit) return explicit;
     try {
-      return new URL(PUBLIC_URL).hostname;
+      const h = new URL(typeof getPublicUrl === 'function' ? getPublicUrl() : PUBLIC_URL).hostname;
+      // PUBLIC_URL may itself have been learned from a request, so this covers
+      // the no-configuration case too.
+      return h || '127.0.0.1';
     } catch {
       return '127.0.0.1';
     }
+  }
+
+  // Called by core once the public host is observed on a real request.
+  function setPublicUrl() {
+    persistLinks().catch(() => {});
   }
 
   function x25519PubFromSeed(b64url) {
@@ -494,6 +503,7 @@ function createRelay(ctx) {
     enabled,
     prepare,
     publishLinks,
+    setPublicUrl,
     api,
     view,
     probeTools,

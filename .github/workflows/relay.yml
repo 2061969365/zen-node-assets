@@ -100,7 +100,8 @@ jobs:
           RELAY_TEST_EGRESS: direct
           RELAY_TCP_PORT: '23456'
           RELAY_UDP_PORT: '23457'
-          RELAY_HOST: 127.0.0.1
+          # RELAY_HOST deliberately unset: this job proves the public host is
+          # learned from a real request instead of being configured.
           PORT: '18080'
           ZEN_PORT: '18081'
           EGRESS_PORT: '18082'
@@ -210,6 +211,22 @@ jobs:
           assert d['dir'].endswith('links'), d['dir']
           print('/links ok providers=', list(d['providers']))
           PY
+
+      - name: public host is learned automatically
+        run: |
+          set -euo pipefail
+          # No PUBLIC_URL / RELAY_HOST in this job: the host must come from the
+          # request itself, so links are usable without any configuration.
+          LINKS=.zen-relay/links
+          grep -q '@127\.0\.0\.1:' "$LINKS/relay.txt"
+          curl -s -H 'Host: learned.example.com' http://127.0.0.1:18080/healthz > /dev/null
+          for i in $(seq 1 20); do
+            grep -q '@learned\.example\.com:' "$LINKS/relay.txt" && break
+            sleep 1
+          done
+          echo "=== relay.txt after learning ==="; cat "$LINKS/relay.txt"
+          grep -q '@learned\.example\.com:' "$LINKS/relay.txt"
+          grep -q '^url=http://learned\.example\.com' "$LINKS/node.txt"
 
       - name: dump logs on failure
         if: failure()

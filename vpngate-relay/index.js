@@ -120,6 +120,43 @@ function resolvePublicUrl() {
 }
 let PUBLIC_URL = resolvePublicUrl();
 
+// Host learning: a request that reaches us already carries the host the client
+// used, so the public address does not need to be configured by hand. Only an
+// explicit PUBLIC_URL wins over what we observe. Ignored for loopback and bare
+// IPs, which describe the panel's internal plumbing rather than the node.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]']);
+let learnedHost = '';
+
+function hostFromRequest(req) {
+  const raw = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').split(',')[0].trim();
+  if (!raw) return '';
+  const host = raw.replace(/:\d+$/, '').toLowerCase();
+  if (!host || LOOPBACK_HOSTS.has(host)) return '';
+  if (/^[0-9.]+$/.test(host) || host.includes(':')) return ''; // bare IPv4/IPv6
+  return host;
+}
+
+// Templates override this to republish links once the host is known.
+let onPublicUrlLearned = null;
+
+// Adopt the observed host unless the operator pinned PUBLIC_URL.
+function learnHost(req) {
+  if (env.PUBLIC_URL || !req) return;
+  if (PUBLIC_URL) return;
+  const host = hostFromRequest(req);
+  if (!host || host === learnedHost) return;
+  learnedHost = host;
+  // Behind a TLS terminator the client spoke https even though we listen plain.
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  PUBLIC_URL = `${proto === 'https' || req.socket && req.socket.encrypted ? 'https' : 'http'}://${host}`;
+  log(`public url learned from request: ${PUBLIC_URL}`);
+  state.learnedPublicUrl = PUBLIC_URL;
+  if (typeof onPublicUrlLearned === 'function') {
+    try { onPublicUrlLearned(PUBLIC_URL); } catch (e) { log('public url hook failed:', e.message); }
+  }
+}
+
+
 const LOG_FILE = path.join(LOG_DIR, 'node.log');
 const ring = [];
 let logBytes = 0;
@@ -1266,6 +1303,7 @@ tick();setInterval(tick,5000);
 }
 
 const server = http.createServer((req, res) => {
+  learnHost(req);
   let u;
   try { u = new URL(req.url, 'http://localhost'); } catch { json(res, 400, { error: 'bad url' }); return; }
   if (u.pathname === '/healthz') {
@@ -1944,6 +1982,21 @@ status = (function (orig) {
   };
 })(status);
 
+// The node address may only become known once a real request arrives.
+onPublicUrlLearned = (function (prev) {
+  return function (url) {
+    linksPut('node', [
+      `url=${url}`,
+      `healthz=${url}/healthz`,
+      `status=${url}/_zen/node/v1/status`,
+      `manifest=${url}/_zen/node/v1/manifest`,
+    ], 'node public address').catch((e) => log('links node update failed:', e.message));
+    if (typeof prev === 'function') {
+      try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+    }
+  };
+})(onPublicUrlLearned);
+
 startAll = (function (orig) {
   return async function () {
     // Publish the node's own address even when bootstrap fails: the links
@@ -2161,6 +2214,7 @@ function createRelay(ctx) {
   const {
     fs, fsp, path, crypto, net, dgram, env, LOG_DIR, log, runCommand, state,
     SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL, startSingbox,
+    getPublicUrl,
     TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
   } = ctx;
 
@@ -2181,10 +2235,18 @@ function createRelay(ctx) {
     const explicit = String(env.RELAY_HOST || '').trim();
     if (explicit) return explicit;
     try {
-      return new URL(PUBLIC_URL).hostname;
+      const h = new URL(typeof getPublicUrl === 'function' ? getPublicUrl() : PUBLIC_URL).hostname;
+      // PUBLIC_URL may itself have been learned from a request, so this covers
+      // the no-configuration case too.
+      return h || '127.0.0.1';
     } catch {
       return '127.0.0.1';
     }
+  }
+
+  // Called by core once the public host is observed on a real request.
+  function setPublicUrl() {
+    persistLinks().catch(() => {});
   }
 
   function x25519PubFromSeed(b64url) {
@@ -2489,6 +2551,7 @@ function createRelay(ctx) {
     enabled,
     prepare,
     publishLinks,
+    setPublicUrl,
     api,
     view,
     probeTools,
@@ -2556,6 +2619,7 @@ const relay = createRelay({
   SINGBOX_PATH, EGRESS_PORT, PORT, ZEN_PORT, PUBLIC_URL,
   startSingbox: (...a) => startSingbox(...a),
   TEMPLATE, VERSION, linksPut, linksFileFor, LINKS_DIR,
+  getPublicUrl: () => PUBLIC_URL,
 });
 
 // Deployment preflight: report python3/curl/openssl to /status even before the
@@ -2599,6 +2663,17 @@ if (relay.enabled) {
     }
     return _relayHandleControl(req, res, u);
   };
+
+  // The host may only become known when a real request arrives (no PUBLIC_URL,
+  // no RELAY_HOST). Republish then, so links never keep a loopback host.
+  onPublicUrlLearned = (function (prev) {
+    return function (url) {
+      relay.setPublicUrl();
+      if (typeof prev === 'function') {
+        try { prev(url); } catch (e) { log('public url hook failed:', e.message); }
+      }
+    };
+  })(onPublicUrlLearned);
 
   // Publish links at boot, not only once startAll reaches startSingbox: on a
   // host whose egress fails, startAll aborts before sing-box ever runs and the
