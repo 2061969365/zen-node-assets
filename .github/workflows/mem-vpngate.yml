@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       template:
-        description: "Template to measure"
+        description: "Template to measure (vpngate or vpngate-lite)"
         required: false
-        default: "vpngate"
+        default: "vpngate-lite"
       baseline:
         description: "Also measure the egress=direct baseline"
         required: false
