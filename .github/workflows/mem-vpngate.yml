@@ -1,0 +1,157 @@
+name: mem-vpngate
+
+# Where does the vpngate template's memory actually go?
+#
+# Prints a per-process breakdown (node, sing-box, gateway, curl, python) using
+# PSS, which is the number a container limit is enforced against. Run this before
+# rewriting anything: a Go rewrite of the wrong component saves nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: "Template to measure"
+        required: false
+        default: "vpngate"
+      baseline:
+        description: "Also measure the egress=direct baseline"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02
+
+jobs:
+  measure:
+    name: mem-${{ github.event.inputs.template || 'vpngate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: cache release assets
+        uses: actions/cache@v4
+        with:
+          path: /tmp/assets
+          key: assets-v2026.12.02-mem
+
+      - name: assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/assets
+          for f in sing-box zen-direct curl sha256sums.txt \
+                   probe_and_select_vpngate.py vpngate_to_singbox.py; do
+            if [ -s "/tmp/assets/$f" ]; then echo "cached: $f"; continue; fi
+            curl -fsSL --retry 3 -o "/tmp/assets/$f" "$ASSETS_BASE_URL/$f"
+          done
+          chmod +x /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl
+          cd /tmp/assets && sha256sum -c --ignore-missing sha256sums.txt
+
+      - name: seed a local asset dir so no download happens mid-measurement
+        run: |
+          set -euo pipefail
+          TPL="${{ github.event.inputs.template || 'vpngate' }}"
+          mkdir -p ".zen-mem-$TPL/assets" ".zen-mem-$TPL/scripts"
+          cp /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl \
+             ".zen-mem-$TPL/assets/"
+          cp /tmp/assets/probe_and_select_vpngate.py \
+             /tmp/assets/vpngate_to_singbox.py ".zen-mem-$TPL/scripts/"
+          ls -la ".zen-mem-$TPL/assets"
+
+      - name: measure with the VPN egress
+        continue-on-error: true
+        run: |
+          TPL="${{ github.event.inputs.template || 'vpngate' }}"
+          bash scripts/measure_one.sh "$TPL" 18080 || true
+
+      - name: measure the egress=direct baseline
+        if: ${{ github.event.inputs.baseline != '0' }}
+        continue-on-error: true
+        env:
+          EGRESS_MODE: direct
+        run: |
+          TPL="${{ github.event.inputs.template || 'vpngate' }}"
+          # Same template, no proxy hop: isolates the VPN stack's cost from the
+          # node runtime's own cost.
+          PORT=28080 ZEN_PORT=28081 EGRESS_PORT=28082 NODE_TOKEN=test \
+          EGRESS_MODE=direct ALLOW_DIRECT_FALLBACK=0 \
+          LOG_DIR=".zen-mem-direct" BOOT_PROBE_TRIES=0 PROBE_INTERVAL_SEC=3600 \
+          node "$TPL/index.js" > /tmp/mem/direct.node.log 2>&1 &
+          pid=$!
+          sleep 90
+          mkdir -p /tmp/mem
+          python3 scripts/mem_report.py --root "$pid" \
+            --out /tmp/mem/direct.mem.json --label direct || true
+          kill "$pid" 2>/dev/null || true
+          pkill -9 -P "$pid" 2>/dev/null || true
+
+      - name: per-process breakdown
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          from pathlib import Path
+
+          rows = []
+          for f in sorted(glob.glob('/tmp/mem/*.mem.json')):
+              try:
+                  d = json.loads(Path(f).read_text())
+              except Exception:
+                  continue
+              label = d.get('label') or Path(f).stem
+              for p in d.get('processes', []):
+                  rows.append((label, p))
+
+          if not rows:
+              print('no measurements captured')
+              raise SystemExit(0)
+
+          print(f"{'sample':<12}{'comm':<16}{'pid':>7}{'PSS MB':>9}{'RSS MB':>9}{'role':<28}")
+          print('-' * 84)
+          totals = {}
+          for label, p in rows:
+              pss = p.get('pss', 0) / 1048576
+              rss = p.get('rss', 0) / 1048576
+              comm = (p.get('comm') or '?')[:15]
+              role = (p.get('role') or '')[:27]
+              pid = p.get('pid', 0)
+              print(f'{label:<12}{comm:<16}{pid:>7}{pss:>9.1f}{rss:>9.1f}{role:<28}')
+              totals[label] = totals.get(label, 0) + pss
+          print('-' * 84)
+          for label, total in sorted(totals.items()):
+              print(f'{label:<12}{"TOTAL":<16}{"":>7}{total:>9.1f}')
+              verdict = 'OK (<200 MB)' if total < 200 else 'OVER BUDGET'
+              print(f'  -> {verdict}')
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
+              fh.write('## vpngate memory breakdown (PSS)\n\n')
+              fh.write('| sample | process | PSS MB | RSS MB |\n|---|---|---|---|\n')
+              for label, p in rows:
+                  fh.write(f"| {label} | `{p.get('comm','?')}` | "
+                           f"{p.get('pss',0)/1048576:.1f} | {p.get('rss',0)/1048576:.1f} |\n")
+              fh.write('\n### totals\n\n| sample | PSS MB | verdict |\n|---|---|---|\n')
+              for label, total in sorted(totals.items()):
+                  fh.write(f"| {label} | {total:.1f} | "
+                           f"{'OK' if total < 200 else 'OVER'} |\n")
+          PY
+
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mem-vpngate
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            /tmp/mem/*
