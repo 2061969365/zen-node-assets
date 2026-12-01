@@ -1584,6 +1584,12 @@ process.on('exit', (code) => { if (!shuttingDown) recordExit('', code); });
 
 reportPreviousExit();
 
+
+// Blocks inserted here run before the socket is bound, which is the only point
+// where a template can still re-exec with different V8 flags. Anything that
+// calls server.listen() earlier makes that impossible: the parent and child
+// then race for the port and the parent wins with the old heap.
+
 server.listen(PORT, '0.0.0.0', () => {
   if (ENV_FILE) log(`config file: ${ENV_FILE.file} (${ENV_FILE.applied} value(s) applied from ${ENV_FILE.keys.length} key(s))`);
   log(`zen-node ${TEMPLATE} ${VERSION} node=${NODE_ID} listening on 0.0.0.0:${PORT} ports zen=${ZEN_PORT} egress=${EGRESS_PORT} mode=${EGRESS_MODE}`);

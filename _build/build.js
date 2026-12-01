@@ -37,6 +37,7 @@ const targets = [
     fallback: 'true',
     block: 'vpngate.block.js',
     pre: ['lite.block.js'],
+    preListen: 'lite.prelisten.js',
     extras: ['links.js', 'curlfix.js'],
     version: '2026.12.02.1',
   },
@@ -56,6 +57,9 @@ for (const t of targets) {
     .replace(/__ALLOW_FALLBACK__/g, t.fallback)
     .replace(/__VERSION__/g, t.version)
     .replace('// __UPDATE_BLOCK__', () => update)
+    .replace('// __PRE_LISTEN__', () => (t.preListen
+      ? fs.readFileSync(path.join(__dirname, t.preListen), 'utf8')
+      : ''))
     .replace('// __TEMPLATE_BLOCK__', () => (pre ? pre + '\n' : '') + block + (extras ? '\n' + extras : ''));
   const dir = path.join(__dirname, '..', t.template);
   fs.mkdirSync(dir, { recursive: true });
