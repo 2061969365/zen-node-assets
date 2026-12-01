@@ -21,15 +21,33 @@ rm -rf "$LOG_DIR"
 mkdir -p /tmp/mem
 
 node "$tpl/index.js" > "/tmp/mem/$tpl.node.log" 2>&1 &
-pid=$!
-echo "$pid" > "/tmp/mem/$tpl.pid"
+launcher=$!
+echo "$launcher" > "/tmp/mem/$tpl.pid"
+
+# A template may re-exec itself before binding (vpngate-lite sets a V8 heap cap
+# that way). Follow the process chain so we measure the generation that is
+# actually serving, not the launcher that already exited.
+pid=$launcher
+for _ in $(seq 1 20); do
+  kids=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null || true)
+  [ -n "${kids// /}" ] || break
+  pid=${kids%% *}
+  sleep 0.5
+done
+echo "measuring pid=$pid (launcher=$launcher)" | tee "/tmp/mem/$tpl.pidnote"
 
 cleanup() {
-  pkill -P "$pid" 2>/dev/null || true
-  kill "$pid" 2>/dev/null || true
+  for p in "$pid" "$launcher"; do
+    [ -n "$p" ] || continue
+    pkill -P "$p" 2>/dev/null || true
+    kill "$p" 2>/dev/null || true
+  done
   sleep 1
-  pkill -9 -P "$pid" 2>/dev/null || true
-  kill -9 "$pid" 2>/dev/null || true
+  for p in "$pid" "$launcher"; do
+    [ -n "$p" ] || continue
+    pkill -9 -P "$p" 2>/dev/null || true
+    kill -9 "$p" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 
