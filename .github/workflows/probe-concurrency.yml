@@ -1,0 +1,166 @@
+name: probe-concurrency
+
+# How many sing-box instances exist at the selection peak?
+#
+# The soak sampled every 3s and never caught more than one, because the probe
+# window is only ~25s and the samples straddled it. This samples every 0.3s
+# *during* selection and reports the real maximum, which is what the memory
+# budget has to cover.
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: "Template to probe"
+        required: false
+        default: "vpngate-lite"
+
+permissions:
+  contents: read
+
+env:
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02
+
+jobs:
+  peak:
+    name: probe-peak
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/assets
+          key: assets-v2026.12.02-peak
+      - name: assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/assets
+          for f in sing-box zen-direct curl sha256sums.txt \
+                   probe_and_select_vpngate.py vpngate_to_singbox.py; do
+            [ -s "/tmp/assets/$f" ] && continue
+            curl -fsSL --retry 3 -o "/tmp/assets/$f" "$ASSETS_BASE_URL/$f"
+          done
+          chmod +x /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl
+
+      - name: sample at 0.3s while selecting
+        run: |
+          set -uo pipefail
+          TPL="${{ github.event.inputs.template || 'vpngate-lite' }}"
+          mkdir -p /tmp/peak ".zen-peak/assets" ".zen-peak/scripts"
+          cp /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl ".zen-peak/assets/"
+          cp /tmp/assets/probe_and_select_vpngate.py /tmp/assets/vpngate_to_singbox.py ".zen-peak/scripts/"
+
+          PORT=18080 ZEN_PORT=18081 EGRESS_PORT=18082 NODE_TOKEN=test \
+          EGRESS_MODE=auto ALLOW_DIRECT_FALLBACK=0 LOG_DIR=.zen-peak \
+          node "$TPL/index.js" > /tmp/peak/node.log 2>&1 &
+          root=$!
+
+          # Sampler: count instances per binary every 0.3s for 6 minutes, which
+          # covers selection plus the first settle.
+          python3 - "$root" 360 0.3 > /tmp/peak/samples.txt <<'PY'
+          import os, sys, time
+          root, ticks, interval = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+          def kids(pid):
+              try:
+                  return [int(x) for x in open(f'/proc/{pid}/task/{pid}/children').read().split()]
+              except Exception:
+                  return []
+          def comm(pid):
+              try: return open(f'/proc/{pid}/comm').read().strip()
+              except Exception: return ''
+          def pss(pid):
+              try:
+                  for line in open(f'/proc/{pid}/smaps_rollup'):
+                      if line.startswith('Pss:'): return int(line.split()[1])
+              except Exception: pass
+              return 0
+          for _ in range(ticks):
+              counts, total, stack = {}, 0, [root]
+              while stack:
+                  p = stack.pop()
+                  c = comm(p)
+                  if c:
+                      counts[c] = counts.get(c, 0) + 1
+                      total += pss(p)
+                  stack.extend(kids(p))
+              print(f"{total//1024}\t"
+                    f"sb={counts.get('sing-box',0)}\t"
+                    f"zd={counts.get('zen-direct',0)}\t"
+                    f"py={counts.get('python3',0)}\t"
+                    f"node={counts.get('node',0)}\t"
+                    f"mb={sorted((c,v) for c,v in counts.items())}")
+              time.sleep(interval)
+          PY
+
+          kill "$root" 2>/dev/null || true
+          pkill -9 -P "$root" 2>/dev/null || true
+          sleep 2
+
+      - name: report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          rows = []
+          for line in Path('/tmp/peak/samples.txt').read_text().splitlines():
+              p = line.split('\t')
+              if len(p) < 6 or not p[0].isdigit():
+                  continue
+              def num(s):
+                  return int(s.split('=')[1])
+              rows.append({
+                  'mb': int(p[0]),
+                  'sb': num(p[1]), 'zd': num(p[2]),
+                  'py': num(p[3]), 'node': num(p[4]),
+              })
+          if not rows:
+              print('no samples'); raise SystemExit(0)
+
+          print(f"samples: {len(rows)} (every 0.3s)")
+          print()
+          print(f"{'sing-box':>10}{'zen-direct':>12}{'python3':>10}{'node':>7}{'MB':>8}{'count':>8}")
+          print('-' * 58)
+          seen = {}
+          for r in rows:
+              key = (r['sb'], r['zd'], r['py'], r['node'])
+              seen.setdefault(key, []).append(r['mb'])
+          for key in sorted(seen, key=lambda k: -max(seen[k])):
+              vals = seen[key]
+              print(f"{key[0]:>10}{key[1]:>12}{key[2]:>10}{key[3]:>7}"
+                    f"{max(vals):>8}{len(vals):>8}")
+          print('-' * 58)
+          peak_sb = max(r['sb'] for r in rows)
+          peak_mb = max(r['mb'] for r in rows)
+          peak_row = max(rows, key=lambda r: r['mb'])
+          print(f'max sing-box instances : {peak_sb}')
+          print(f'max tree memory        : {peak_mb} MB')
+          print(f'at that moment         : sing-box={peak_row["sb"]} '
+                f'zen-direct={peak_row["zd"]} python3={peak_row["py"]} node={peak_row["node"]}')
+          print()
+          print('VERDICT:', 'STABLE under 200' if peak_mb < 200 else 'EXCEEDS 200')
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
+              fh.write(f'## probe peak: {peak_sb} sing-box, {peak_mb} MB\n\n')
+              fh.write('| sing-box | zen-direct | python3 | node | peak MB | samples |\n')
+              fh.write('|---|---|---|---|---|---|\n')
+              for key in sorted(seen, key=lambda k: -max(seen[k])):
+                  fh.write(f'| {key[0]} | {key[1]} | {key[2]} | {key[3]} | {max(seen[key])} | {len(seen[key])} |\n')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-peak
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            /tmp/peak/*
