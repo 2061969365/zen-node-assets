@@ -1,0 +1,8 @@
+# Shell and Python assets run on Linux. A CRLF checkout turns
+# `set -euo pipefail` into `set: pipefail` under bash and silently skips the
+# whole measurement step, so pin the line endings here.
+*.sh            text eol=lf
+*.py            text eol=lf
+scripts/*       text eol=lf
+*.yml           text eol=lf
+*.js            text eol=lf
