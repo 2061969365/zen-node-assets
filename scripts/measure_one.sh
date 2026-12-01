@@ -27,12 +27,20 @@ echo "$launcher" > "/tmp/mem/$tpl.pid"
 # A template may re-exec itself before binding (vpngate-lite sets a V8 heap cap
 # that way). Follow the process chain so we measure the generation that is
 # actually serving, not the launcher that already exited.
+# vpngate-lite re-execs with spawnSync, so the launcher blocks for the child's
+# entire lifetime and the launcher pid stays a valid tree root. Follow a child
+# only when the launcher has already exited (async re-exec builds).
 pid=$launcher
 for _ in $(seq 1 20); do
+  kill -0 "$pid" 2>/dev/null || break
   kids=$(cat "/proc/$pid/task/$pid/children" 2>/dev/null || true)
-  [ -n "${kids// /}" ] || break
-  pid=${kids%% *}
-  sleep 0.5
+  [ -n "${kids// /}" ] || { sleep 0.5; continue; }
+  # Children that are sing-box/zen-direct belong to the measured tree; only a
+  # node child means we are looking at a re-exec launcher.
+  first=${kids%% *}
+  comm=$(cat "/proc/$first/comm" 2>/dev/null || true)
+  if [ "$comm" = "node" ]; then pid=$first; break; fi
+  break
 done
 echo "measuring pid=$pid (launcher=$launcher)" | tee "/tmp/mem/$tpl.pidnote"
 
