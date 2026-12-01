@@ -1886,6 +1886,9 @@ env.VPNGATE_MAX_CANDIDATES = String(LITE_PROBE_CANDIDATES);
 // defaults because this block runs after core.js has been laid down.
 const LITE_GOMEMLIMIT = '20MiB';
 const LITE_GOGC = '25';
+// Cap the scheduler width: on an 8-core runner sing-box otherwise sizes its
+// internal pools for 8 concurrent workers.
+const LITE_GO_MAXPROCS = 2;
 
 // --- crash guards ----------------------------------------------------------
 // An upstream ECONNRESET used to terminate the whole process ("Unhandled 'error'
@@ -1905,6 +1908,53 @@ env.SINGBOX_GOMEMLIMIT = LITE_GOMEMLIMIT;
 env.SINGBOX_GOGC = LITE_GOGC;
 env.GOMEMLIMIT = LITE_GOMEMLIMIT;
 env.GOGC = LITE_GOGC;
+
+// GOMEMLIMIT is a soft ceiling: the Go runtime slows allocation near it but
+// does not hand pages back promptly, so sing-box still sat at 65 MB. GOMEMLIMIT
+// plus a low GOGC is the pair that actually keeps the live heap small, and
+// GODEBUG=madvdontneed=1 makes the scavenger return freed spans to the OS
+// immediately instead of sitting on them.
+env.GODEBUG = 'madvdontneed=1';
+env.MALLOC_ARENA_MAX = '2';
+
+// sing-box defaults to one worker per core, and every worker costs a goroutine
+// stack plus its own buffers. The node is I/O bound, not CPU bound.
+env.GOMAXPROCS = String(LITE_GO_MAXPROCS);
+
+// --- V8 heap, applied by re-exec ------------------------------------------
+// --max-old-space-size cannot be changed once the isolate exists, so the only
+// way to enforce it is a re-exec. Measured: the default heap grew to 89 MB,
+// which alone is most of the budget. Re-exec once, guarded by a marker so a
+// restart loop is impossible.
+const LITE_HEAP_MB = 40;
+const LITE_REEXEC_MARK = 'ZEN_LITE_HEAP';
+if (env[LITE_REEXEC_MARK] !== '1') {
+  try {
+    // --max-old-space-size is NOT the total heap: on Node 24 it reported a
+    // 232 MB limit for a "40 MB" setting, because new-space and code-space sit
+    // outside it. --max-heap-size caps the whole heap and reports 40 MB.
+    const self = spawn(process.execPath, [
+      `--max-heap-size=${LITE_HEAP_MB}`,
+      '--max-semi-space-size=2',
+      '--optimize-for-size',
+      ...process.argv.slice(1),
+    ], {
+      stdio: 'inherit',
+      cwd: process.cwd(),
+      env: { ...process.env, [LITE_REEXEC_MARK]: '1' },
+    });
+    self.on('exit', (code, signal) => {
+      if (signal) process.kill(process.pid, signal);
+      else process.exit(code == null ? 0 : code);
+    });
+    self.on('error', (e) => log('lite re-exec failed:', e.message));
+    log(`lite: re-exec with --max-heap-size=${LITE_HEAP_MB}`);
+    // This generation must not start a second copy of the stack.
+    setTimeout(() => process.exit(0), 2000);
+  } catch (e) {
+    log('lite re-exec threw:', (e && e.message) || String(e));
+  }
+}
 
 // --- self measurement ------------------------------------------------------
 function liteReadPssKb(pid) {
