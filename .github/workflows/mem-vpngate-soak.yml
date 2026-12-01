@@ -1,0 +1,171 @@
+name: mem-vpngate-soak
+
+# Is the 196 MB sample a stable ceiling, or did it catch a transient?
+#
+# Samples the process tree every few seconds for several minutes and reports the
+# maximum, not a single point. A one-shot "-o pss" reading cannot answer
+# "is this stable", which is the question that actually matters before deploying.
+
+on:
+  workflow_dispatch:
+    inputs:
+      template:
+        description: "Template to soak"
+        required: false
+        default: "vpngate-lite"
+      minutes:
+        description: "How long to sample"
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+
+env:
+  ASSETS_BASE_URL: https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02
+
+jobs:
+  soak:
+    name: soak-${{ github.event.inputs.template || 'vpngate-lite' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/assets
+          key: assets-v2026.12.02-soak
+
+      - name: assets
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/assets
+          for f in sing-box zen-direct curl sha256sums.txt \
+                   probe_and_select_vpngate.py vpngate_to_singbox.py; do
+            if [ -s "/tmp/assets/$f" ]; then continue; fi
+            curl -fsSL --retry 3 -o "/tmp/assets/$f" "$ASSETS_BASE_URL/$f"
+          done
+          chmod +x /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl
+
+      - name: run and sample the tree
+        run: |
+          set -uo pipefail
+          TPL="${{ github.event.inputs.template || 'vpngate-lite' }}"
+          MIN="${{ github.event.inputs.minutes || '8' }}"
+          mkdir -p /tmp/soak ".zen-soak/assets" ".zen-soak/scripts"
+          cp /tmp/assets/sing-box /tmp/assets/zen-direct /tmp/assets/curl ".zen-soak/assets/"
+          cp /tmp/assets/probe_and_select_vpngate.py /tmp/assets/vpngate_to_singbox.py ".zen-soak/scripts/"
+
+          PORT=18080 ZEN_PORT=18081 EGRESS_PORT=18082 NODE_TOKEN=test \
+          EGRESS_MODE=auto ALLOW_DIRECT_FALLBACK=0 LOG_DIR=.zen-soak \
+          node "$TPL/index.js" > /tmp/soak/node.log 2>&1 &
+          root=$!
+
+          # Sample until the deadline. For each tick, sum PSS across the whole
+          # descendant tree (not just direct children: the selector spawns
+          # temporary sing-box + zen-direct pairs).
+          END=$(( $(date +%s) + MIN * 60 ))
+          : > /tmp/soak/samples.txt
+          while [ "$(date +%s)" -lt "$END" ]; do
+            python3 - "$root" >> /tmp/soak/samples.txt <<'PY'
+          import os, sys
+          def kids(pid):
+              try:
+                  return [int(x) for x in open(f'/proc/{pid}/task/{pid}/children').read().split()]
+              except Exception:
+                  return []
+          def pss(pid):
+              try:
+                  for line in open(f'/proc/{pid}/smaps_rollup'):
+                      if line.startswith('Pss:'): return int(line.split()[1])
+              except Exception: pass
+              return 0
+          def comm(pid):
+              try: return open(f'/proc/{pid}/comm').read().strip()
+              except Exception: return '?'
+          root = int(sys.argv[1])
+          total, procs, stack = 0, [], [root]
+          while stack:
+              p = stack.pop()
+              v = pss(p)
+              if v:
+                  total += v
+                  procs.append(f'{comm(p)}:{v//1024}')
+              stack.extend(kids(p))
+          print(f'{total//1024}\t{len(procs)}\t{",".join(sorted(procs))}')
+          PY
+            sleep 3
+          done
+
+          kill "$root" 2>/dev/null || true
+          pkill -9 -P "$root" 2>/dev/null || true
+          sleep 2
+
+      - name: statistics
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          f = Path('/tmp/soak/samples.txt')
+          rows = []
+          for line in f.read_text().splitlines():
+              parts = line.split('\t')
+              if len(parts) >= 2 and parts[0].isdigit():
+                  rows.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) > 2 else ''))
+
+          if not rows:
+              print('no samples')
+              raise SystemExit(0)
+
+          vals = sorted(r[0] for r in rows)
+          n = len(vals)
+          def pct(p):
+              return vals[min(n - 1, int(n * p / 100))]
+          over200 = sum(1 for v in vals if v >= 200)
+          over180 = sum(1 for v in vals if v >= 180)
+
+          print(f'samples      : {n} (every 3s)')
+          print(f'min          : {vals[0]} MB')
+          print(f'median       : {vals[n//2]} MB')
+          print(f'p90          : {pct(90)} MB')
+          print(f'p95          : {pct(95)} MB')
+          print(f'max          : {vals[-1]} MB')
+          print(f'>= 200 MB    : {over200} sample(s)')
+          print(f'>= 180 MB    : {over180} sample(s)')
+          print('-' * 60)
+          print('tallest sample tree:')
+          worst = max(rows, key=lambda r: r[0])
+          for item in worst[2].split(','):
+              print('  ', item)
+
+          verdict = 'STABLE under 200' if vals[-1] < 200 else 'EXCEEDS 200'
+          print('-' * 60)
+          print('VERDICT:', verdict)
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
+              fh.write(f'## soak: {n} samples, peak {vals[-1]} MB — {verdict}\n\n')
+              fh.write(f'| metric | MB |\n|---|---|\n')
+              fh.write(f'| min | {vals[0]} |\n| median | {vals[n//2]} |\n')
+              fh.write(f'| p90 | {pct(90)} |\n| p95 | {pct(95)} |\n| max | {vals[-1]} |\n\n')
+              fh.write(f'samples >= 200 MB: **{over200}**\n')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-${{ github.event.inputs.template || 'vpngate-lite' }}
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            /tmp/soak/*
