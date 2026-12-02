@@ -122,18 +122,69 @@ function cpuGovernorWorkerMain() {
   let throttledMs = 0;
   let lastAvg = 0;
 
+  // ---- calibration sampling (layer 1) --------------------------------------
+  // The platform meters from the outside and we cannot read its number from
+  // here, so the only way to learn the real policy is a time series plus the
+  // process lifetime it belongs to. Samples are buffered and appended in blocks
+  // so a 250ms tick never turns into 250ms of synchronous disk I/O.
+  const SAMPLE_MS = Math.max(1000, Number(process.env.CPU_SAMPLE_MS) || 5000);
+  const SAMPLE_FILE = path2.join(LOG_DIR || '.zen', 'cpu-samples.jsonl');
+  const RUNS_FILE = path2.join(LOG_DIR || '.zen', 'runs.jsonl');
+  let sampleBuf = [];
+  let lastSampleAt = 0;
+  let runStartedAt = Date.now();
+  let peakPct = 0;
+
+  const flushSamples = () => {
+    if (!sampleBuf.length) return;
+    try { fs2.appendFileSync(SAMPLE_FILE, sampleBuf.join('\n') + '\n'); sampleBuf = []; } catch {}
+  };
+
+  const recordRunStart = (reason) => {
+    runStartedAt = Date.now();
+    peakPct = 0;
+    try {
+      fs2.appendFileSync(RUNS_FILE, JSON.stringify({
+        event: 'start',
+        at: new Date(runStartedAt).toISOString(),
+        pid: ROOT,
+        cap: CAP,
+        tickMs: TICK_MS,
+        windowSec: WINDOW_SEC,
+        reason: reason,
+      }) + '\n');
+    } catch {}
+  };
+
   const contBatch = (batch) => {
     for (const pid of batch) { try { process.kill(pid, 'SIGCONT'); } catch {} }
   };
 
   const workerExit = () => {
     try { contBatch(lastBatch); } catch {}
+    flushSamples();
+    // A 'stop' record whose uptime is far below a normal session, followed by a
+    // fresh 'start' with no 'clean' marker, is the platform killing us — the
+    // only reliably observable signal that the cap is still too high.
+    try {
+      fs2.appendFileSync(RUNS_FILE, JSON.stringify({
+        event: 'stop',
+        at: new Date().toISOString(),
+        pid: ROOT,
+        uptimeSec: Math.round((Date.now() - runStartedAt) / 1000),
+        peakPct: Number(peakPct.toFixed(1)),
+        stops: stops,
+        throttledMs: throttledMs,
+        secondsThrottled: Number((throttledMs / 1000).toFixed(1)),
+      }) + '\n');
+    } catch {}
     wlog('worker exit stops=' + stops + ' throttledMs=' + throttledMs);
     process.exit(0);
   };
   process.on('SIGTERM', workerExit);
   process.on('SIGINT', workerExit);
 
+  recordRunStart('worker');
   wlog('worker start root=' + ROOT + ' cap=' + CAP + '% tick=' + TICK_MS + 'ms window=' + WINDOW_SEC + 's maxPause=' + MAX_PAUSE_MS + 'ms');
 
   setInterval(() => {
@@ -163,6 +214,24 @@ function cpuGovernorWorkerMain() {
         if (ring.length > RING_MAX) ring.shift();
         const avg = ring.reduce((a, b) => a + b, 0) / ring.length;
         lastAvg = avg;
+        if (pct > peakPct) peakPct = pct;
+
+        // Layer-1 calibration sample: instantaneous whole-tree %, the rolling
+        // average, and what the controller believes the raw demand is.
+        if (now - lastSampleAt >= SAMPLE_MS) {
+          lastSampleAt = now;
+          sampleBuf.push(JSON.stringify({
+            t: new Date(now).toISOString(),
+            uptimeSec: Math.round((now - runStartedAt) / 1000),
+            pct: Number(pct.toFixed(2)),
+            avg: Number(avg.toFixed(2)),
+            demand: Number(demand.toFixed(2)),
+            cap: CAP,
+            stops: stops,
+            procs: snap.tree.length,
+          }));
+          if (sampleBuf.length >= 12) flushSamples();
+        }
         if (avg > CAP) {
           const pause = Math.min(MAX_PAUSE_MS, Math.round(TICK_MS * (1 - CAP / Math.max(demand, avg))));
           lastPauseMs = pause;
