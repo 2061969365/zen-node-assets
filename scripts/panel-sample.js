@@ -20,7 +20,7 @@ const path = require('path');
 const BASE = 'https://wispbyte.com';
 const OUT = path.resolve(process.env.PANEL_OUT || 'panel.jsonl');
 const COUNT = Math.max(1, Number(process.env.PANEL_SAMPLES) || 12);
-const INTERVAL_MS = Math.max(2000, Number(process.env.PANEL_INTERVAL_MS) || 15000);
+const INTERVAL_MS = Math.max(2000, Math.round((Number(process.env.PANEL_INTERVAL_SEC) || 15) * 1000));
 
 function parseAccount(raw) {
   if (!raw) return null;

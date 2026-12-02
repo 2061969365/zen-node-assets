@@ -33,7 +33,7 @@ jobs:
           WISPBYTE_COOKIE: ${{ secrets.WISPBYTE_COOKIE }}
           WISPBYTE_1: ${{ secrets.WISPBYTE_1 }}
           PANEL_SAMPLES: ${{ inputs.samples }}
-          PANEL_INTERVAL_MS: ${{ fromJSON(inputs.interval_sec) * 1000 }}
+          PANEL_INTERVAL_SEC: ${{ inputs.interval_sec }}
         run: node scripts/panel-sample.js
 
       - name: Restore local samples (optional)
