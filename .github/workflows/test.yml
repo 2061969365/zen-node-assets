@@ -71,7 +71,15 @@ jobs:
           set -euo pipefail
           node - <<'JS'
           const fs = require('fs');
-          const src = fs.readFileSync(process.env.TPL + '/index.js', 'utf8');
+          const tpl = process.env.TPL;
+          const src = fs.readFileSync(tpl + '/index.js', 'utf8');
+          // These invariants describe the vpngate selector. The warp and
+          // wireproxy templates never contained it, so asserting them there
+          // fails for the wrong reason -- skip when the selector is absent.
+          if (!src.includes('probe_and_select_vpngate')) {
+            console.log('n/a ' + tpl + ': no vpngate selector in this template');
+            process.exit(0);
+          }
           const must = [
             ['selector budget restored', /VPNGATE_MAX_CANDIDATES \|\| 35/.test(src)
                                        && /VPNGATE_CONCURRENCY \|\| 20/.test(src)],
