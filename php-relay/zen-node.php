@@ -270,6 +270,68 @@ if ($pathOnly === '/status') {
     return;
 }
 
+// Can this host carry WARP? WARP is WireGuard over UDP 2408, so the one thing
+// that decides it is whether a UDP datagram can leave the container. A send()
+// that returns true proves only that the syscall worked -- a firewall drops in
+// silence -- so the honest report is "sent" plus the fact that only a real
+// handshake settles it.
+if ($pathOnly === '/udp-check') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+
+    $result = [
+        'target' => '162.159.192.1:2408',
+        'dns' => [],
+        'udp' => [],
+        'verdict' => '',
+    ];
+
+    // Resolve first: failing DNS looks identical to failing UDP from here.
+    $ip = @gethostbyname('engage.cloudflareclient.com');
+    $result['dns']['engage.cloudflareclient.com'] = $ip;
+    $result['dns']['ok'] = ($ip !== 'engage.cloudflareclient.com');
+
+    $targets = [
+        '162.159.192.1:2408',
+        '162.159.193.10:2408',
+        '188.114.98.224:2408',
+    ];
+    $anyOk = false;
+    foreach ($targets as $t) {
+        list($host, $p) = explode(':', $t);
+        $one = ['target' => $t, 'socket' => false, 'sent' => 0, 'error' => ''];
+        $sock = @stream_socket_client("udp://{$host}:{$p}", $errno, $errstr, 2);
+        if ($sock === false) {
+            $one['error'] = $errstr !== '' ? $errstr : ('errno ' . $errno);
+        } else {
+            $one['socket'] = true;
+            stream_set_timeout($sock, 2);
+            // A WireGuard handshake initiation: type 1, reserved 0, sender 0,
+            // then zeros. Cloudflare will drop it (bad MAC), but the kernel
+            // attempting the send is the thing being measured.
+            $payload = "\x01\x00\x00\x00" . str_repeat("\x00", 144);
+            $n = @fwrite($sock, $payload);
+            $one['sent'] = is_int($n) ? $n : 0;
+            if ($one['sent'] > 0) {
+                $anyOk = true;
+            } else {
+                $one['error'] = 'fwrite failed';
+            }
+            @fclose($sock);
+        }
+        $result['udp'][] = $one;
+    }
+
+    $result['verdict'] = $anyOk
+        ? 'udp-send-ok: datagrams leave the container. WARP is worth attempting; '
+          . 'only a real handshake proves the round trip.'
+        : 'udp-send-failed: no datagram could be sent, so a WireGuard tunnel '
+          . 'cannot be established here.';
+
+    echo json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    return;
+}
+
 if ($pathOnly === '/v1' || strncmp($pathOnly, '/v1/', 4) === 0) {
     $state = zen_ensure_running($dir, $port);
     if (!$state['alive']) {
