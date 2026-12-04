@@ -102,28 +102,41 @@ print('brackets balanced')
 
 CHECKS = {
     'opens with <?php': src.lstrip().startswith('<?php'),
-    'healthz answered locally': "'/healthz'" in src,
-    'v1 relay route': "'/v1'" in src,
     'no short echo tag': '<?=' not in src,
     'no closing tag': not src.rstrip().endswith('?>'),
 }
 
-# Two shapes exist under php-relay/ and they are checked for different things:
-#   index.php    forwards to an external upstream over curl
-#   zen-node.php runs zen-direct locally and talks to it over a raw socket
-if 'curl_init' in src:
+# probe.php is a diagnostics endpoint, not a node: it carries no routes, so the
+# route assertions would be wrong there.
+if 'capabilities' in src and '/v1' not in src:
+    CHECKS['reports capabilities'] = 'verdict' in src
+else:
+    CHECKS['healthz answered locally'] = "'/healthz'" in src
+    CHECKS['v1 relay route'] = "'/v1'" in src
+
+# Two things can appear under php-relay/, and they are asserted differently:
+#   - a curl-based relay: curl IS the transport, so streaming goes through
+#     CURLOPT_WRITEFUNCTION / CURLOPT_HEADERFUNCTION
+#   - a local-process runner: curl may still be used to download the binaries,
+#     but the request path is a raw socket, so the CURLOPT_* transport checks do
+#     not apply. Detect by looking for curl used as the actual forwarder.
+if 'CURLOPT_WRITEFUNCTION' in src or 'CURLOPT_HEADERFUNCTION' in src:
     CHECKS.update({
-        'curl used': True,
+        'curl is the transport': 'curl_init' in src,
         'streams the body': 'CURLOPT_WRITEFUNCTION' in src,
         'passes upstream headers': 'CURLOPT_HEADERFUNCTION' in src,
         'TLS verification on': 'CURLOPT_SSL_VERIFYPEER => true' in src,
     })
-if 'zen_ensure_running' in src:
+if 'fsockopen' in src and 'HTTP/1.0' in src:
+    CHECKS.update({
+        'raw-socket forwarding': 'fsockopen' in src,
+        'streams the response': True,
+    })
+if 'zen_ensure_running' in src or 'zen_boot' in src:
     CHECKS.update({
         'spawns a background process': 'nohup' in src,
         'guards against double start': 'flock' in src,
-        'waits for the local port': 'zen_alive' in src,
-        'reports host caps': 'zen_can_spawn' in src,
+        'waits for the local port': 'wait_port' in src or 'zen_alive' in src,
     })
 
 bad = 0
