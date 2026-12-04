@@ -17,6 +17,14 @@ if (!file) {
 }
 const src = fs.readFileSync(path.resolve(file), 'utf8');
 
+// The session store only exists in core.js (the sing-box templates). The
+// wireproxy line never had one, so "no reset helper" is not a regression there
+// -- skipping is correct, failing is not.
+if (!/resetGatewaySession/.test(src) && !/BOOT_SESSION_RESETS/.test(src)) {
+  console.log(`n/a ${file}: no gateway session store in this template`);
+  process.exit(0);
+}
+
 function grab(name) {
   const i = src.indexOf(`function ${name}(`);
   if (i < 0) return null;

@@ -1,0 +1,14 @@
+{
+  "name": "warp-wireproxy-paas",
+  "version": "2026.12.05.1",
+  "private": true,
+  "description": "zen-node on WARP (userspace WireGuard), tuned for PaaS hosting",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "check": "node --check index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
