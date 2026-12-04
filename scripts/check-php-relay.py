@@ -104,13 +104,27 @@ CHECKS = {
     'opens with <?php': src.lstrip().startswith('<?php'),
     'healthz answered locally': "'/healthz'" in src,
     'v1 relay route': "'/v1'" in src,
-    'curl used': 'curl_init' in src,
-    'streams the body': 'CURLOPT_WRITEFUNCTION' in src,
-    'passes upstream headers': 'CURLOPT_HEADERFUNCTION' in src,
-    'TLS verification on': 'CURLOPT_SSL_VERIFYPEER => true' in src,
     'no short echo tag': '<?=' not in src,
     'no closing tag': not src.rstrip().endswith('?>'),
 }
+
+# Two shapes exist under php-relay/ and they are checked for different things:
+#   index.php    forwards to an external upstream over curl
+#   zen-node.php runs zen-direct locally and talks to it over a raw socket
+if 'curl_init' in src:
+    CHECKS.update({
+        'curl used': True,
+        'streams the body': 'CURLOPT_WRITEFUNCTION' in src,
+        'passes upstream headers': 'CURLOPT_HEADERFUNCTION' in src,
+        'TLS verification on': 'CURLOPT_SSL_VERIFYPEER => true' in src,
+    })
+if 'zen_ensure_running' in src:
+    CHECKS.update({
+        'spawns a background process': 'nohup' in src,
+        'guards against double start': 'flock' in src,
+        'waits for the local port': 'zen_alive' in src,
+        'reports host caps': 'zen_can_spawn' in src,
+    })
 
 bad = 0
 for name, ok in CHECKS.items():
