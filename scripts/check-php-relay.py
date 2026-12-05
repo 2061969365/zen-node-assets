@@ -154,6 +154,20 @@ if "'/net'" in src:
         'compares tunnel and direct': "'via_tunnel'" in src and "'direct'" in src,
     })
 
+# Panel contract. The panel probes /health and requires a JSON body carrying
+# run_id or egress_ip, and reads /_zen/node/v1/manifest expecting its own
+# templateType.
+if "'/_zen/node/v1/'" in src:
+    CHECKS.update({
+        'health endpoint for the panel': "$path === '/health'" in src,
+        'manifest endpoint': "'manifest'" in src,
+        'status endpoint': "action === 'status'" in src,
+        'logs endpoint': "action === 'logs'" in src,
+        'bearer auth on management': 'mgmt_authorized' in src,
+        'token persisted like the node templates': "'/node-token'" in src,
+        'no update capability (would push js over php)': "'update'" not in src.split('capabilities')[1][:160] if 'capabilities' in src else True,
+    })
+
 # WARP path invariants. Only assert these when the file actually builds a tunnel;
 # a direct-only variant has no start_warp and must not be failed for it.
 if 'start_warp' in src:
@@ -171,11 +185,15 @@ if 'start_warp' in src:
             'dns is ipv4': "' -d 1.1.1.1'" in src,
             'local-dns fallback': "' --local-dns'" in src,
             'socks probe before success': 'socks_probe' in src,
-            '429 rotates the identity': 'rotate_warp' in src and '$upstreamStatus === 429' in src,
+            '429 triggers recovery': 'handle_429' in src and '$upstreamStatus === 429' in src,
+            'session cycle first': 'restart_warp_session' in src,
+            'identity is the second stage': 'rotate_identity_unlocked' in src,
+            'no nested lock in the 429 path': src.count('rotate_identity_unlocked(') >= 2,
+            'escalates on a repeat 429': 'consecutive429' in src,
+            'success clears the streak': 'note_success' in src,
             'rotation is locked': 'LOCK_EX | LOCK_NB' in src,
             'rotation drops the config': 'unlink(usque_config_file())' in src,
             'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,
-            'manual rotate can bypass cooldown': 'ignoreCooldown' in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
             'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,

@@ -679,6 +679,252 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $zenPort = zen_port();
 $warpPort = warp_port();
 
+/** Public base URL, as the panel should reach this node. */
+function public_url(): string
+{
+    $pinned = setting('PUBLIC_URL', '');
+    if ($pinned !== '') {
+        return rtrim($pinned, '/');
+    }
+    $host = (string) ($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? '');
+    if ($host === '') {
+        return '';
+    }
+    $proto = (string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? 'https');
+    return $proto . '://' . $host;
+}
+
+/**
+ * Management token, following the same contract as the Node templates: the value
+ * comes from NODE_TOKEN when set, otherwise it is generated once and written to
+ * <state>/node-token so it survives within the container and can be copied into
+ * the panel.
+ */
+function mgmt_token(): string
+{
+    $envToken = setting('NODE_TOKEN', '');
+    if ($envToken !== '') {
+        return $envToken;
+    }
+    $file = state_dir() . '/node-token';
+    if (@is_file($file)) {
+        $saved = trim((string) @file_get_contents($file));
+        if ($saved !== '') {
+            return $saved;
+        }
+    }
+    $generated = bin2hex(random_bytes(24));
+    @file_put_contents($file, $generated . "\n");
+    @chmod($file, 0600);
+    return $generated;
+}
+
+function mgmt_authorized(): bool
+{
+    $want = mgmt_token();
+    $header = (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? '');
+    $alt = (string) ($_SERVER['HTTP_X_ZEN_NODE_TOKEN'] ?? '');
+    $got = stripos($header, 'bearer ') === 0 ? trim(substr($header, 7)) : trim($alt);
+    return $got !== '' && hash_equals($want, $got);
+}
+
+function mgmt_json(int $code, array $payload): void
+{
+    http_response_code($code);
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+    echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR), "\n";
+}
+
+/** Tail of one log file, for /_zen/node/v1/logs. */
+function tail_file(string $path, int $lines): array
+{
+    if (!@is_file($path)) {
+        return [];
+    }
+    $size = @filesize($path) ?: 0;
+    $fp = @fopen($path, 'rb');
+    if ($fp === false) {
+        return [];
+    }
+    fseek($fp, max(0, $size - 32768));
+    $data = (string) fread($fp, 32768);
+    fclose($fp);
+    $all = preg_split('/\R/', $data);
+    return array_slice($all, -max(1, $lines));
+}
+
+/** Kick a boot after the response has been handed back, with a short debounce. */
+function boot_async(): void
+{
+    $dir = state_dir();
+    $marker = $dir . '/boot.attempt';
+    if (@is_file($marker) && (time() - (int) @filemtime($marker)) < 45) {
+        return;
+    }
+    @touch($marker);
+    if (function_exists('fastcgi_finish_request')) {
+        fastcgi_finish_request();
+    }
+    boot();
+}
+
+// The panel probes GET /health and requires a 200 JSON body with run_id or
+// egress_ip (internal/nodes/probe.go). Other templates answer this from the
+// gateway, so this proxies zen-direct's own /health verbatim -- its fields are
+// exactly the panel's healthPayload.
+if ($path === '/health') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+
+    $gwUp = port_open($zenPort);
+    $warpUp = port_open($warpPort);
+    $health = $gwUp ? gateway_json($zenPort, '/health', 8.0) : null;
+
+    if (!is_array($health)) {
+        http_response_code(503);
+        echo json_encode([
+            'status' => 'down',
+            'gateway' => $gwUp ? 'up' : 'down',
+            'warp' => $warpUp ? 'up' : 'down',
+            'run_id' => '',
+            'egress_ip' => '',
+        ], JSON_UNESCAPED_SLASHES);
+        // A container reset leaves nothing running and no request necessarily
+        // arrives; the panel's probe is then the only trigger, so start it after
+        // the reply has been sent.
+        boot_async();
+        return;
+    }
+
+    if (!$warpUp) {
+        // The gateway is alive but the tunnel is not, so this node cannot serve.
+        // Reporting 200 here would show a healthy node that fails every call.
+        http_response_code(503);
+        $health['status'] = 'tunnel-down';
+        echo json_encode($health, JSON_UNESCAPED_SLASHES);
+        boot_async();
+        return;
+    }
+
+    echo json_encode($health, JSON_UNESCAPED_SLASHES);
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Panel management API: /_zen/node/v1/*
+// ---------------------------------------------------------------------------
+// Same shape the Node templates expose, so zen-console can read the node and
+// show its state. templateType is "warp" and version matches the panel's warp
+// template, which makes diffNativeNode report Clean instead of offering a push.
+// Deliberately no update/rollback capability: the panel would push index.js
+// (JavaScript) over this PHP file and break the node.
+if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
+    $action = substr($path, 14);
+
+    if (!mgmt_authorized()) {
+        mgmt_json(401, [
+            'error' => 'unauthorized',
+            'hint' => 'Authorization: Bearer <NODE_TOKEN>; the value is in '
+                . state_dir() . '/node-token when NODE_TOKEN is unset',
+        ]);
+        return;
+    }
+
+    if ($action === 'manifest') {
+        mgmt_json(200, [
+            'apiVersion' => '1',
+            'kind' => 'zen-node',
+            'nodeId' => setting('NODE_ID', 'php-usque-1'),
+            'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
+            'publicUrl' => public_url(),
+            'capabilities' => ['start', 'stop', 'restart', 'rotate', 'logs'],
+            'healthPath' => '/health',
+            'dataPath' => '/v1',
+            'engine' => 'usque-masque',
+        ]);
+        return;
+    }
+
+    if ($action === 'status') {
+        $health = port_open($zenPort) ? gateway_json($zenPort, '/health', 8.0) : null;
+        mgmt_json(200, [
+            'nodeId' => setting('NODE_ID', 'php-usque-1'),
+            'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
+            'phase' => (port_open($zenPort) && port_open($warpPort)) ? 'running' : 'down',
+            'alive' => [
+                'gateway' => port_open($zenPort),
+                'warp' => port_open($warpPort),
+            ],
+            'egress' => [
+                'ip' => is_array($health) ? ($health['egress_ip'] ?? '') : '',
+                'hostIp' => direct_ip(),
+            ],
+            'rotations' => read_rotate_state(),
+            'health' => $health,
+        ]);
+        return;
+    }
+
+    if ($action === 'logs') {
+        $lines = max(1, min(2000, (int) ($_GET['tail'] ?? 200)));
+        $dir = state_dir();
+        $out = '';
+        foreach (['php-node.log', 'warp.log', 'zen-direct.log'] as $f) {
+            $out .= "===== {$f} =====\n";
+            $tail = tail_file($dir . '/' . $f, $lines);
+            $out .= ($tail ? implode("\n", $tail) : '(missing)') . "\n\n";
+        }
+        header('content-type: text/plain; charset=utf-8');
+        header('cache-control: no-store');
+        echo $out;
+        return;
+    }
+
+    if ($method === 'POST' && $action === 'restart') {
+        $dir = state_dir();
+        kill_pid_file($dir . '/zen-direct.pid');
+        kill_pid_file($dir . '/warp.pid');
+        @unlink($dir . '/boot.done');
+        usleep(600000);
+        mgmt_json(200, ['ok' => true, 'boot' => boot()]);
+        return;
+    }
+
+    if ($method === 'POST' && $action === 'start') {
+        mgmt_json(200, ['ok' => true, 'boot' => boot()]);
+        return;
+    }
+
+    if ($method === 'POST' && $action === 'stop') {
+        $dir = state_dir();
+        kill_pid_file($dir . '/zen-direct.pid');
+        kill_pid_file($dir . '/warp.pid');
+        @unlink($dir . '/boot.done');
+        mgmt_json(200, ['ok' => true, 'phase' => 'stopped']);
+        return;
+    }
+
+    if ($method === 'POST' && $action === 'rotate') {
+        $mode = (string) ($_GET['mode'] ?? 'auto');
+        if ($mode === 'session') {
+            $r = restart_warp_session();
+            mgmt_json(200, ['ok' => $r['ok'], 'stage' => 'session', 'ip' => warp_tunnel_ip()]);
+        } elseif ($mode === 'identity') {
+            $r = rotate_identity('panel request', true);
+            mgmt_json(200, ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => warp_tunnel_ip()]);
+        } else {
+            mgmt_json(200, handle_429());
+        }
+        return;
+    }
+
+    mgmt_json(404, ['error' => 'unknown action', 'action' => $action]);
+    return;
+}
+
 if ($path === '/healthz') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
@@ -724,6 +970,16 @@ if ($path === '/status') {
             'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
         ],
         'rotations' => read_rotate_state(),
+        'mgmt' => [
+            'manifest' => '/_zen/node/v1/manifest',
+            'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
+            'nodeId' => setting('NODE_ID', 'php-usque-1'),
+            'tokenFromEnv' => setting('NODE_TOKEN', '') !== '',
+            // Shown so it can be pasted into the panel. Set NODE_TOKEN (or
+            // HIDE_MGMT_TOKEN=1) to keep it out of this public response.
+            'token' => setting('HIDE_MGMT_TOKEN', '0') === '1' ? '(hidden)' : mgmt_token(),
+        ],
         'stateDir' => $dir,
         'files' => [
             'zen-direct' => @is_file($dir . '/zen-direct'),
@@ -801,28 +1057,25 @@ if ($path === '/rotate') {
         }
     }
 
-    $before = '';
-    if (port_open($zenPort)) {
-        $h = gateway_json($zenPort, '/health', 6.0);
-        if (is_array($h)) {
-            $before = (string) ($h['egress_ip'] ?? '');
-        }
-    }
+    $before = warp_tunnel_ip();
 
     $t0 = microtime(true);
-    $result = rotate_warp('manual', true);
-    $elapsed = round(microtime(true) - $t0, 1);
-
-    $after = '';
-    if (port_open($zenPort)) {
-        $h = gateway_json($zenPort, '/health', 8.0);
-        if (is_array($h)) {
-            $after = (string) ($h['egress_ip'] ?? '');
-        }
+    $mode = (string) ($_GET['mode'] ?? 'identity');
+    if ($mode === 'session') {
+        $r = restart_warp_session();
+        $result = ['ok' => $r['ok'], 'stage' => 'session', 'reason' => $r['reason'] ?? ''];
+    } elseif ($mode === 'auto') {
+        $result = handle_429();
+    } else {
+        $r = rotate_identity('manual', true);
+        $result = ['ok' => $r['ok'], 'stage' => 'identity', 'reason' => $r['reason'] ?? ''];
     }
+    $elapsed = round(microtime(true) - $t0, 1);
+    $after = warp_tunnel_ip();
 
     echo json_encode([
         'ok' => $result['ok'],
+        'stage' => $result['stage'] ?? '',
         'reason' => $result['reason'] ?? '',
         'beforeIp' => $before,
         'afterIp' => $after,
@@ -857,18 +1110,110 @@ if ($path === '/log') {
 }
 
 /**
- * Throw away the WARP identity and build a new one.
+ * Restart the tunnel without touching the WARP identity.
  *
- * A 429 from the API means this egress is out of free quota. Unlike a WireGuard
- * tunnel, the WARP identity is just a file, so the recovery is cheap: drop the
- * config, register again, restart the tunnel and the gateway. The next request
- * then leaves from a different Cloudflare address.
- *
- * The lock is taken non-blocking on purpose. Ten concurrent requests can all
- * receive 429 in the same second, and only one of them should perform the
- * rotation while the rest return immediately.
+ * usque drops its MASQUE session when idle and reconnects on demand, and a new
+ * session is routinely assigned a different Cloudflare egress address. So the
+ * cheap answer to a spent egress is to cycle the process, not to register a new
+ * account: one local restart, no call to the registration endpoint.
  */
-function rotate_warp(string $reason, bool $ignoreCooldown = false): array
+function restart_warp_session(): array
+{
+    $dir = state_dir();
+    kill_pid_file($dir . '/warp.pid');
+    usleep(600000);
+    // start_warp() sees the existing config and skips registration.
+    return start_warp();
+}
+
+/**
+ * Replace the WARP identity itself.
+ *
+ * Kept as the second stage: it costs a registration round trip, which is rate
+ * limited, so it is only worth doing when a session restart did not produce a
+ * different address or the same egress keeps returning 429.
+ *
+ * Callers that already hold rotate.lock must use rotate_identity_unlocked():
+ * flock is per file description, so taking it twice from one request would
+ * fail and silently skip the rotation.
+ */
+function rotate_identity(string $reason, bool $ignoreCooldown = false): array
+{
+    $lock = @fopen(state_dir() . '/rotate.lock', 'c');
+    if ($lock === false) {
+        return ['ok' => false, 'reason' => 'no lock file'];
+    }
+    if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        return ['ok' => false, 'reason' => 'another request is already rotating'];
+    }
+    try {
+        return rotate_identity_unlocked($reason, $ignoreCooldown);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false): array
+{
+    $dir = state_dir();
+
+    $state = read_rotate_state();
+    // Guard against a tight loop: if registration itself starts failing with
+    // 429 we would otherwise hammer the endpoint on every request. A manual
+    // trigger skips this, because it exists precisely to test the mechanism.
+    $now = time();
+    $cooldown = max(0, (int) setting('ROTATE_COOLDOWN_SEC', '15'));
+    if (!$ignoreCooldown
+        && !empty($state['lastAt'])
+        && ($now - (int) $state['lastAt']) < $cooldown) {
+        return ['ok' => false, 'reason' => 'cooling down after the last rotation'];
+    }
+
+    zlog('rotating WARP identity: ' . $reason);
+    kill_pid_file($dir . '/zen-direct.pid');
+    kill_pid_file($dir . '/warp.pid');
+    @unlink(usque_config_file());
+    @unlink($dir . '/boot.done');
+    usleep(800000);
+
+    $state['count'] = (int) ($state['count'] ?? 0) + 1;
+    $state['identityCount'] = (int) ($state['identityCount'] ?? 0) + 1;
+    $state['lastAt'] = $now;
+    $state['lastReason'] = $reason;
+    write_rotate_state($state);
+
+    $b = boot();
+    $ip = warp_tunnel_ip();
+    if ($ip !== '') {
+        $state['lastIp'] = $ip;
+        write_rotate_state($state);
+    }
+    zlog('identity rotation ' . ($b['ok'] ? 'complete: ' . $ip : 'failed: ' . ($b['reason'] ?? '')));
+    return $b;
+}
+
+/** The address the tunnel itself currently exits as, read from the SOCKS side. */
+function warp_tunnel_ip(float $timeout = 10.0): string
+{
+    if (!port_open(warp_port())) {
+        return '';
+    }
+    $p = socks_probe(warp_port(), $timeout);
+    if (!empty($p['ok']) && !empty($p['ip'])) {
+        return (string) $p['ip'];
+    }
+    return '';
+}
+
+/**
+ * Recover from a 429.
+ *
+ * Stage one cycles the MASQUE session, which usually gets a new egress address
+ * for free. Stage two, only when the first did not change the address or when
+ * the previous 429 already triggered a session cycle, replaces the identity.
+ */
+function handle_429(): array
 {
     $dir = state_dir();
     $lock = @fopen($dir . '/rotate.lock', 'c');
@@ -881,41 +1226,64 @@ function rotate_warp(string $reason, bool $ignoreCooldown = false): array
 
     try {
         $state = read_rotate_state();
-        // Guard against a tight loop: if registration itself starts failing with
-        // 429 we would otherwise hammer the endpoint on every request. A manual
-        // trigger skips this, because it exists precisely to test the mechanism.
-        $now = time();
-        $cooldown = max(0, (int) setting('ROTATE_COOLDOWN_SEC', '15'));
-        if (!$ignoreCooldown
-            && !empty($state['lastAt'])
-            && ($now - (int) $state['lastAt']) < $cooldown) {
-            return ['ok' => false, 'reason' => 'cooling down after the last rotation'];
-        }
-
-        zlog('rotating WARP identity: ' . $reason);
-        kill_pid_file($dir . '/zen-direct.pid');
-        kill_pid_file($dir . '/warp.pid');
-        @unlink(usque_config_file());
-        @unlink($dir . '/boot.done');
-        usleep(800000);
-
-        $state['count'] = (int) ($state['count'] ?? 0) + 1;
-        $state['lastAt'] = $now;
-        $state['lastReason'] = $reason;
-        $state['lastFromIp'] = (string) ($state['lastIp'] ?? '');
+        $streak = (int) ($state['consecutive429'] ?? 0) + 1;
+        $state['consecutive429'] = $streak;
+        $state['lastAt'] = time();
+        $state['lastReason'] = '429';
         write_rotate_state($state);
 
-        $b = boot();
-        $health = $b['ok'] ? gateway_json(zen_port(), '/health', 6.0) : null;
-        if (is_array($health) && !empty($health['egress_ip'])) {
-            $state['lastIp'] = $health['egress_ip'];
+        $before = warp_tunnel_ip();
+        $state['lastFromIp'] = $before;
+
+        if ($streak >= 2) {
+            // The previous 429 already cycled the session and it did not help.
+            $state['stage'] = 'identity';
             write_rotate_state($state);
+            $r = rotate_identity_unlocked('429 again after a session cycle');
+            $ip = warp_tunnel_ip();
+            if ($ip !== '') {
+                $state['lastIp'] = $ip;
+            }
+            write_rotate_state($state);
+            return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
         }
-        zlog('rotation ' . ($b['ok'] ? 'complete: ' . ($state['lastIp'] ?? '?') : 'failed: ' . $b['reason']));
-        return $b;
+
+        $state['stage'] = 'session';
+        write_rotate_state($state);
+        $r = restart_warp_session();
+        $after = warp_tunnel_ip();
+        if ($r['ok'] && $after !== '' && $after !== $before) {
+            $state['sessionCount'] = (int) ($state['sessionCount'] ?? 0) + 1;
+            $state['lastIp'] = $after;
+            write_rotate_state($state);
+            zlog('session cycle produced a new egress: ' . $before . ' -> ' . $after);
+            return ['ok' => true, 'stage' => 'session', 'ip' => $after];
+        }
+
+        // Same address, or the tunnel did not come back: escalate now rather
+        // than spending another 429 to learn the same thing.
+        zlog('session cycle gave ' . ($after === '' ? 'no tunnel' : 'the same address')
+            . '; escalating to a new identity');
+        $r = rotate_identity_unlocked('session cycle produced no new address', true);
+        $ip = warp_tunnel_ip();
+        if ($ip !== '') {
+            $state['lastIp'] = $ip;
+        }
+        write_rotate_state($state);
+        return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
     } finally {
         flock($lock, LOCK_UN);
         fclose($lock);
+    }
+}
+
+/** A request that did not end in 429 means the current egress still has quota. */
+function note_success(): void
+{
+    $state = read_rotate_state();
+    if ((int) ($state['consecutive429'] ?? 0) !== 0) {
+        $state['consecutive429'] = 0;
+        write_rotate_state($state);
     }
 }
 
@@ -1030,13 +1398,16 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     fclose($fp);
 
     // 429 means this WARP egress is out of quota. Hand the response back first,
-    // then re-register: fastcgi_finish_request() ends the client's wait without
-    // ending the script, so the rotation cost is not paid by the caller.
+    // then recover: cycle the session (cheap, usually a new address) and only
+    // replace the identity if that did not help. fastcgi_finish_request() ends
+    // the client's wait without ending the script.
     if ($upstreamStatus === 429) {
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
         }
-        rotate_warp('upstream returned 429');
+        handle_429();
+    } elseif ($upstreamStatus > 0 && $upstreamStatus < 400) {
+        note_success();
     }
     return;
 }
