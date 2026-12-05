@@ -241,19 +241,19 @@ function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
 }
 
 /**
- * Send a real request through the SOCKS5 listener and report the address it
- * came back as. socks5h lets the proxy do the name resolution, which is what
- * zen-direct will do too, so this tests the same path end to end.
+ * Send a real request through a SOCKS5 listener and report the body.
+ * socks5h lets the proxy resolve the name, which is the same path zen-direct
+ * takes, so this tests the tunnel rather than the host's own resolver.
  */
-function socks_probe(int $port, float $timeout = 15.0): array
+function socks_fetch(int $port, string $url, float $timeout = 15.0): array
 {
-    $res = ['ok' => false, 'ip' => '', 'error' => ''];
+    $res = ['ok' => false, 'body' => '', 'error' => ''];
     if (!function_exists('curl_init')) {
         $res['ok'] = true;
         $res['error'] = 'curl unavailable, unverified';
         return $res;
     }
-    $ch = curl_init('https://api.ipify.org');
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_PROXY => 'socks5h://127.0.0.1:' . $port,
@@ -271,7 +271,41 @@ function socks_probe(int $port, float $timeout = 15.0): array
         return $res;
     }
     $res['ok'] = true;
-    $res['ip'] = trim((string) $body);
+    $res['body'] = trim((string) $body);
+    return $res;
+}
+
+function socks_probe(int $port, float $timeout = 15.0): array
+{
+    $r = socks_fetch($port, 'https://api.ipify.org', $timeout);
+    return ['ok' => $r['ok'], 'ip' => $r['body'], 'error' => $r['error']];
+}
+
+/** Fetch without any proxy, to see what the host itself can reach. */
+function direct_fetch(string $url, float $timeout = 12.0): array
+{
+    $res = ['ok' => false, 'body' => '', 'error' => ''];
+    if (!function_exists('curl_init')) {
+        return $res;
+    }
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => (int) $timeout,
+        CURLOPT_CONNECTTIMEOUT => (int) $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_NOPROXY => '*',
+    ]);
+    $body = curl_exec($ch);
+    $err = curl_error($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($body === false || $code < 200 || $code >= 300) {
+        $res['error'] = $err !== '' ? $err : ('http ' . $code);
+        return $res;
+    }
+    $res['ok'] = true;
+    $res['body'] = trim((string) $body);
     return $res;
 }
 
@@ -691,6 +725,48 @@ if ($path === '/status') {
         ],
         'booted' => @is_file($dir . '/boot.done'),
         'health' => $health,
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    return;
+}
+
+if ($path === '/net') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+
+    // What WARP assigned to this device, straight from the registration.
+    $assigned = ['ipv4' => '', 'ipv6' => '', 'endpoint_v4' => '', 'endpoint_v6' => ''];
+    $cfg = usque_config_file();
+    if (@is_file($cfg)) {
+        $d = json_decode((string) @file_get_contents($cfg), true);
+        if (is_array($d)) {
+            foreach ($assigned as $k => $_) {
+                $assigned[$k] = (string) ($d[$k] ?? '');
+            }
+        }
+    }
+
+    // IPv4-only and IPv6-only destinations, tried through the tunnel and
+    // directly, so the two paths can be compared instead of guessed at.
+    $viaTunnel = [
+        'v4' => socks_fetch($warpPort, 'https://ipv4.icanhazip.com', 18.0),
+        'v6' => socks_fetch($warpPort, 'https://ipv6.icanhazip.com', 18.0),
+        'v6_alt' => socks_fetch($warpPort, 'https://api6.ipify.org', 18.0),
+    ];
+    $direct = [
+        'v4' => direct_fetch('https://ipv4.icanhazip.com'),
+        'v6' => direct_fetch('https://ipv6.icanhazip.com'),
+    ];
+
+    $v6works = $viaTunnel['v6']['ok'] || $viaTunnel['v6_alt']['ok'];
+    echo json_encode([
+        'assigned' => $assigned,
+        'via_tunnel' => $viaTunnel,
+        'direct' => $direct,
+        'ipv6_through_tunnel' => $v6works,
+        'note' => $v6works
+            ? 'IPv6 reaches the internet through the tunnel'
+            : 'IPv6 does not reach the internet through the tunnel; the device has '
+              . 'an internal IPv6 address but no usable IPv6 egress',
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
     return;
 }

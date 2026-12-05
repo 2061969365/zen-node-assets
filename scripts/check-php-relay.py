@@ -139,6 +139,13 @@ if 'zen_ensure_running' in src or 'zen_boot' in src or 'start_warp' in src:
         'waits for the local port': 'wait_port' in src or 'zen_alive' in src,
     })
 
+if "'/net'" in src:
+    CHECKS.update({
+        'ipv6 probe exists': 'ipv6.icanhazip.com' in src,
+        'ipv4 comparison': 'ipv4.icanhazip.com' in src,
+        'compares tunnel and direct': "'via_tunnel'" in src and "'direct'" in src,
+    })
+
 # WARP path invariants. Only assert these when the file actually builds a tunnel;
 # a direct-only variant has no start_warp and must not be failed for it.
 if 'start_warp' in src:
