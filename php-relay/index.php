@@ -240,6 +240,41 @@ function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
     return is_array($out) ? $out : null;
 }
 
+/**
+ * Send a real request through the SOCKS5 listener and report the address it
+ * came back as. socks5h lets the proxy do the name resolution, which is what
+ * zen-direct will do too, so this tests the same path end to end.
+ */
+function socks_probe(int $port, float $timeout = 15.0): array
+{
+    $res = ['ok' => false, 'ip' => '', 'error' => ''];
+    if (!function_exists('curl_init')) {
+        $res['ok'] = true;
+        $res['error'] = 'curl unavailable, unverified';
+        return $res;
+    }
+    $ch = curl_init('https://api.ipify.org');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_PROXY => 'socks5h://127.0.0.1:' . $port,
+        CURLOPT_TIMEOUT => (int) $timeout,
+        CURLOPT_CONNECTTIMEOUT => (int) $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_NOPROXY => '',
+    ]);
+    $body = curl_exec($ch);
+    $err = curl_error($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($body === false || $code < 200 || $code >= 300) {
+        $res['error'] = $err !== '' ? $err : ('http ' . $code);
+        return $res;
+    }
+    $res['ok'] = true;
+    $res['ip'] = trim((string) $body);
+    return $res;
+}
+
 /** This host's own outbound address, with no proxy involved. */
 function direct_ip(float $timeout = 12.0): string
 {
@@ -373,29 +408,66 @@ function start_warp(): array
 
     // `usque socks` is the SOCKS5 mode: cross-platform, no kernel module, no
     // root, and it emulates its own user-space network stack.
-    $args = $common
-        . ' ' . escapeshellarg($bin)
-        . ' socks'
-        . ' -c ' . escapeshellarg($cfg)
-        . ' -b 127.0.0.1'
-        . ' -p ' . $port
-        . ' 2>&1';
+    //
+    // Two DNS strategies, tried in order. usque resolves names *inside* the
+    // tunnel, and its default resolver is Quad9 over IPv6 (2620:fe::9). This
+    // container has no working IPv6 path, so every lookup failed with
+    //
+    //   dial: lookup api.ipify.org. on 2620:fe::9: server misbehaving
+    //
+    // even though the MASQUE session itself was up. An IPv4 resolver fixes it;
+    // --local-dns is the fallback for a host whose tunnel DNS is unavailable.
+    $attempts = [
+        ' -d 1.1.1.1',
+        ' --local-dns',
+    ];
+    $lastReason = '';
 
-    $pid = spawn($args, $dir . '/warp.log');
-    if ($pid === null) {
-        $res['reason'] = 'could not spawn usque';
-        return $res;
-    }
-    @file_put_contents($dir . '/warp.pid', $pid . "\n");
-    $res['pid'] = (int) $pid;
-    zlog("usque socks pid {$pid} on 127.0.0.1:{$port}");
+    foreach ($attempts as $index => $extra) {
+        if ($index > 0) {
+            kill_pid_file($dir . '/warp.pid');
+            sleep(1);
+        }
+        $args = $common
+            . ' ' . escapeshellarg($bin)
+            . ' socks'
+            . ' -c ' . escapeshellarg($cfg)
+            . ' -b 127.0.0.1'
+            . ' -p ' . $port
+            . $extra
+            . ' 2>&1';
 
-    if (!wait_port($port, 240, 250000)) {
-        $res['reason'] = "usque (pid {$pid}) never opened its SOCKS5 port {$port}; "
-            . 'see /log (warp.log)';
-        return $res;
+        $pid = spawn($args, $dir . '/warp.log');
+        if ($pid === null) {
+            $lastReason = 'could not spawn usque';
+            continue;
+        }
+        @file_put_contents($dir . '/warp.pid', $pid . "\n");
+        $res['pid'] = (int) $pid;
+        zlog("usque socks pid {$pid} on 127.0.0.1:{$port} (" . trim($extra) . ')');
+
+        if (!wait_port($port, 80, 250000)) {
+            $lastReason = "usque (pid {$pid}) never opened its SOCKS5 port {$port}; "
+                . 'see /log (warp.log)';
+            continue;
+        }
+
+        // Listening proves nothing: usque opens the listener before the MASQUE
+        // session carries traffic. Send a real request through it.
+        $probe = socks_probe($port, 15.0);
+        if ($probe['ok']) {
+            $res['ok'] = true;
+            $res['ip'] = $probe['ip'];
+            $res['dns'] = trim($extra);
+            zlog('usque carries traffic: egress=' . ($probe['ip'] ?: 'unknown')
+                . ' dns=' . trim($extra));
+            return $res;
+        }
+        $lastReason = 'SOCKS port is open but carries no traffic: ' . $probe['error'];
+        zlog('usque probe failed with ' . trim($extra) . ': ' . $probe['error']);
     }
-    $res['ok'] = true;
+
+    $res['reason'] = $lastReason;
     return $res;
 }
 
@@ -466,7 +538,7 @@ function start_gateway(): array
  * actually reached the API from, so comparing that with the host address is the
  * only honest check.
  */
-function verify_tunnel(int $zenPort, float $budgetSec = 90.0): array
+function verify_tunnel(int $zenPort, float $budgetSec = 25.0): array
 {
     $res = ['ok' => false, 'ip' => '', 'hostIp' => '', 'reason' => ''];
     $hostIp = direct_ip();

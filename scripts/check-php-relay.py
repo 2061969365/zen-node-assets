@@ -153,6 +153,9 @@ if 'start_warp' in src:
         CHECKS.update({
             'tunnel client is usque': True,
             'registers a warp identity': ' register --accept-tos' in src,
+            'dns is ipv4': "' -d 1.1.1.1'" in src,
+            'local-dns fallback': "' --local-dns'" in src,
+            'socks probe before success': 'socks_probe' in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
             'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,
