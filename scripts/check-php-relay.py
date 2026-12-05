@@ -152,7 +152,7 @@ if 'start_warp' in src:
     if "'usque'" in src or '"usque"' in src or 'usque' in src.split('function start_warp')[1][:2000]:
         CHECKS.update({
             'tunnel client is usque': True,
-            'registers a warp identity': "' register -c '" in src,
+            'registers a warp identity': ' register --accept-tos' in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
             'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,

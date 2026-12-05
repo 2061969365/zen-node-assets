@@ -299,7 +299,10 @@ function ensure_binary(string $name): string
 
 function usque_config_file(): string
 {
-    return state_dir() . '/usque/config.json';
+    // Not state_dir()/usque: that path is the usque *binary*, and mkdir on a
+    // file fails with "not a directory" -- which is exactly what the first boot
+    // reported.
+    return state_dir() . '/usque-data/config.json';
 }
 
 function start_warp(): array
@@ -325,7 +328,7 @@ function start_warp(): array
         return $res;
     }
 
-    $cfgDir = $dir . '/usque';
+    $cfgDir = $dir . '/usque-data';
     if (!@is_dir($cfgDir)) {
         @mkdir($cfgDir, 0700, true);
     }
@@ -351,8 +354,11 @@ function start_warp(): array
     if ($needRegister) {
         $out = [];
         $rc = 0;
+        // --accept-tos: without it, register blocks on an interactive
+        // "Do you agree? (y/n)" prompt, reads EOF, and exits 2.
         @exec(
-            $common . ' ' . escapeshellarg($bin) . ' register -c ' . escapeshellarg($cfg) . ' 2>&1',
+            $common . ' ' . escapeshellarg($bin) . ' register --accept-tos'
+                . ' -c ' . escapeshellarg($cfg) . ' 2>&1',
             $out,
             $rc
         );
@@ -597,8 +603,8 @@ if ($path === '/status') {
         'warp' => [
             'mode' => 'usque-masque',
             'pid' => (int) trim((string) @file_get_contents($dir . '/warp.pid')),
-            'config' => $dir . '/usque/config.json',
-            'registered' => @is_file($dir . '/usque/config.json'),
+            'config' => usque_config_file(),
+            'registered' => @is_file(usque_config_file()),
         ],
         'egress' => [
             'ip' => $egressIp,
