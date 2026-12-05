@@ -683,6 +683,7 @@ if ($path === '/status') {
             'hostIp' => $hostIp,
             'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
         ],
+        'rotations' => read_rotate_state(),
         'stateDir' => $dir,
         'files' => [
             'zen-direct' => @is_file($dir . '/zen-direct'),
@@ -715,6 +716,84 @@ if ($path === '/log') {
         fclose($fp);
     }
     return;
+}
+
+/**
+ * Throw away the WARP identity and build a new one.
+ *
+ * A 429 from the API means this egress is out of free quota. Unlike a WireGuard
+ * tunnel, the WARP identity is just a file, so the recovery is cheap: drop the
+ * config, register again, restart the tunnel and the gateway. The next request
+ * then leaves from a different Cloudflare address.
+ *
+ * The lock is taken non-blocking on purpose. Ten concurrent requests can all
+ * receive 429 in the same second, and only one of them should perform the
+ * rotation while the rest return immediately.
+ */
+function rotate_warp(string $reason): array
+{
+    $dir = state_dir();
+    $lock = @fopen($dir . '/rotate.lock', 'c');
+    if ($lock === false) {
+        return ['ok' => false, 'reason' => 'no lock file'];
+    }
+    if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        return ['ok' => false, 'reason' => 'another request is already rotating'];
+    }
+
+    try {
+        $state = read_rotate_state();
+        // Guard against a tight loop: if registration itself starts failing with
+        // 429 we would otherwise hammer the endpoint on every request.
+        $now = time();
+        $cooldown = max(0, (int) setting('ROTATE_COOLDOWN_SEC', '15'));
+        if (!empty($state['lastAt']) && ($now - (int) $state['lastAt']) < $cooldown) {
+            return ['ok' => false, 'reason' => 'cooling down after the last rotation'];
+        }
+
+        zlog('rotating WARP identity: ' . $reason);
+        kill_pid_file($dir . '/zen-direct.pid');
+        kill_pid_file($dir . '/warp.pid');
+        @unlink(usque_config_file());
+        @unlink($dir . '/boot.done');
+        usleep(800000);
+
+        $state['count'] = (int) ($state['count'] ?? 0) + 1;
+        $state['lastAt'] = $now;
+        $state['lastReason'] = $reason;
+        $state['lastFromIp'] = (string) ($state['lastIp'] ?? '');
+        write_rotate_state($state);
+
+        $b = boot();
+        $health = $b['ok'] ? gateway_json(zen_port(), '/health', 6.0) : null;
+        if (is_array($health) && !empty($health['egress_ip'])) {
+            $state['lastIp'] = $health['egress_ip'];
+            write_rotate_state($state);
+        }
+        zlog('rotation ' . ($b['ok'] ? 'complete: ' . ($state['lastIp'] ?? '?') : 'failed: ' . $b['reason']));
+        return $b;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+function read_rotate_state(): array
+{
+    $f = state_dir() . '/rotate.json';
+    if (!@is_file($f)) {
+        return [];
+    }
+    $d = json_decode((string) @file_get_contents($f), true);
+    return is_array($d) ? $d : [];
+}
+
+function write_rotate_state(array $state): void
+{
+    @file_put_contents(
+        state_dir() . '/rotate.json',
+        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+    );
 }
 
 if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
@@ -768,6 +847,7 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     @ob_implicit_flush(true);
 
     $sentHead = false;
+    $upstreamStatus = 0;
     $buf = '';
     while (!feof($fp)) {
         $chunk = fread($fp, 8192);
@@ -783,7 +863,8 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
             $head = substr($buf, 0, $split);
             $buf = substr($buf, $split + 4);
             if (preg_match('#^HTTP/\d(?:\.\d)?\s+(\d{3})#i', $head, $m)) {
-                http_response_code((int) $m[1]);
+                $upstreamStatus = (int) $m[1];
+                http_response_code($upstreamStatus);
             }
             if (preg_match_all('#^([A-Za-z-]+):\s*(.+)$#m', $head, $mm, PREG_SET_ORDER)) {
                 foreach ($mm as $h) {
@@ -803,6 +884,16 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
         }
     }
     fclose($fp);
+
+    // 429 means this WARP egress is out of quota. Hand the response back first,
+    // then re-register: fastcgi_finish_request() ends the client's wait without
+    // ending the script, so the rotation cost is not paid by the caller.
+    if ($upstreamStatus === 429) {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+        rotate_warp('upstream returned 429');
+    }
     return;
 }
 
