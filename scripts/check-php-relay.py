@@ -195,6 +195,7 @@ if 'start_warp' in src:
             'rotation drops the config': 'unlink(usque_config_file())' in src,
             'tunnel stop is verified': 'function stop_warp' in src and 'still open after kill -9' in src,
             'rotation uses the verified stop': 'stop_warp()' in src,
+            'egress change has a settle window': 'wait_egress_change' in src,
             'no premature lastAt': "$state['lastAt'] = time();" not in src,
             '429 body is logged': 'upstream 429 body' in src,
             'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,

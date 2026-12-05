@@ -1133,7 +1133,9 @@ if ($path === '/rotate') {
         $result = ['ok' => $r['ok'], 'stage' => 'identity', 'reason' => $r['reason'] ?? ''];
     }
     $elapsed = round(microtime(true) - $t0, 1);
-    $after = warp_tunnel_ip();
+    // The new session takes a while to carry traffic; report the address it ends
+    // up using rather than the one that happened to answer first.
+    $after = wait_egress_change($before, 20.0);
 
     echo json_encode([
         'ok' => $result['ok'],
@@ -1242,6 +1244,7 @@ function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false):
     // Stop and confirm both ports are gone. Starting a replacement while the old
     // process still holds the port silently reuses it, which is how a rotation
     // can report success while keeping the same egress.
+    $before = warp_tunnel_ip(8.0);
     stop_gateway();
     $tunnelStopped = stop_warp();
     @unlink(usque_config_file());
@@ -1252,6 +1255,7 @@ function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false):
     $state['identityCount'] = (int) ($state['identityCount'] ?? 0) + 1;
     $state['lastAt'] = $now;
     $state['lastReason'] = $reason;
+    $state['lastFromIp'] = $before;
     write_rotate_state($state);
 
     if (!$tunnelStopped) {
@@ -1261,9 +1265,11 @@ function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false):
     }
 
     $b = boot();
-    $ip = warp_tunnel_ip();
+    // The new identity is only visible once its MASQUE session carries traffic.
+    $ip = wait_egress_change($before, 20.0);
     if ($ip !== '') {
         $state['lastIp'] = $ip;
+        $state['ipChanged'] = ($before !== '' && $ip !== $before);
         write_rotate_state($state);
     }
     zlog('identity rotation ' . ($b['ok'] ? 'complete: ' . $ip : 'failed: ' . ($b['reason'] ?? '')));
@@ -1281,6 +1287,32 @@ function warp_tunnel_ip(float $timeout = 10.0): string
         return (string) $p['ip'];
     }
     return '';
+}
+
+/**
+ * Wait for the tunnel egress to become something other than $before.
+ *
+ * A restarted usque opens its SOCKS port immediately but the new MASQUE session
+ * takes a while to carry traffic, and the egress address only changes once that
+ * session is the one being used. Probing straight after the restart therefore
+ * reads the old address and wrongly concludes the rotation did nothing -- which
+ * is exactly what made the 429 path escalate on every pass.
+ */
+function wait_egress_change(string $before, float $budgetSec = 20.0): string
+{
+    $deadline = microtime(true) + $budgetSec;
+    $last = '';
+    while (microtime(true) < $deadline) {
+        $ip = warp_tunnel_ip(8.0);
+        if ($ip !== '') {
+            $last = $ip;
+            if ($before === '' || $ip !== $before) {
+                return $ip;
+            }
+        }
+        usleep(1500000);
+    }
+    return $last;
 }
 
 /**
@@ -1321,7 +1353,7 @@ function handle_429(): array
             $state['stage'] = 'identity';
             write_rotate_state($state);
             $r = rotate_identity_unlocked('429 again after a session cycle', true);
-            $ip = warp_tunnel_ip();
+            $ip = wait_egress_change($before, 20.0);
             if ($ip !== '') {
                 $state['lastIp'] = $ip;
                 $state['ipChanged'] = ($before !== '' && $ip !== $before);
@@ -1333,7 +1365,8 @@ function handle_429(): array
         $state['stage'] = 'session';
         write_rotate_state($state);
         $r = restart_warp_session();
-        $after = warp_tunnel_ip();
+        // Give the new MASQUE session time to actually take over before judging.
+        $after = wait_egress_change($before, 20.0);
         if ($r['ok'] && $after !== '' && $after !== $before) {
             $state['sessionCount'] = (int) ($state['sessionCount'] ?? 0) + 1;
             $state['lastIp'] = $after;
@@ -1348,7 +1381,7 @@ function handle_429(): array
         zlog('session cycle gave ' . ($after === '' ? 'no tunnel' : 'the same address')
             . '; escalating to a new identity');
         $r = rotate_identity_unlocked('session cycle produced no new address', true);
-        $ip = warp_tunnel_ip();
+        $ip = wait_egress_change($before, 20.0);
         if ($ip !== '') {
             $state['lastIp'] = $ip;
             $state['ipChanged'] = ($before !== '' && $ip !== $before);
