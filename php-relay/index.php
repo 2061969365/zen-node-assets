@@ -7,22 +7,26 @@
  *
  *   index.php
  *     └─ boot (once, under a lock)
- *          ├─ warp-plus   → SOCKS5 on 127.0.0.1:18080, traffic exits via WARP
+ *          ├─ usque       → SOCKS5 on 127.0.0.1:18080, traffic exits via WARP
  *          ├─ zen-direct  → gateway on 127.0.0.1:18081, HTTPS_PROXY = socks5
  *          └─ verify      → zen-direct /health egress_ip must differ from the
  *                           host address, otherwise the tunnel is not carrying
  *                           traffic and the node is reported as down
  *
- * Why warp-plus and not sing-box or wireproxy:
+ * Why MASQUE (usque) and not a WireGuard client:
  *
  *   wireproxy:  Unable to update bind: operation not supported
  *   sing-box:   unable to update bind: operation not supported
+ *   warp-plus:  Unable to update bind: operation not supported (wireguard-go)
  *
- *   Both need to bind a network device. This container has no /dev/net/tun and
- *   no CAP_NET_ADMIN, so the kernel refuses. warp-plus builds its interface with
- *   golang.zx2c4.com/wireguard/tun/netstack -- a fake TUN inside the Go process
- *   -- so it never touches a kernel device and needs no capability. UDP outbound
- *   is available here, which is all it actually needs.
+ *   All three fail in the same place inside wireguard-go:
+ *     Device.BindUpdate() -> startRouteListener() -> netlink route socket
+ *   This container refuses AF_NETLINK route sockets, and that call is not
+ *   optional, so every WireGuard tunnel dies before its first handshake.
+ *
+ *   usque speaks MASQUE (Connect-IP over HTTP/3), so there is no WireGuard
+ *   device and no netlink. It needs only outbound UDP for QUIC, which this host
+ *   has. `usque socks` exposes a plain SOCKS5 listener with no root and no TUN.
  *
  * There is no direct-egress fallback on purpose: a node that claims to be up
  * while sending traffic from the host address is worse than one that is down.
@@ -75,7 +79,7 @@ function asset_base(): string
 function expected_sha256(string $name): string
 {
     $pinned = [
-        'warp-plus' => '9b9fbc7d709966b2170c075c71ad3a78628bacf1daed3a960bfa8482faff4a1e',
+        'usque' => 'a3ad4dce52cc33825fd8bfab520bb2a03f80891b69920819aa391d6a42c6bf10',
         'zen-direct' => '073977e648d4a0244241a0b20a475c8274bf55434f6c0762668f37a545ad8c3e',
     ];
     return setting(strtoupper(str_replace('-', '_', $name)) . '_SHA256', $pinned[$name] ?? '');
@@ -277,8 +281,26 @@ function ensure_binary(string $name): string
 }
 
 // ---------------------------------------------------------------------------
-// WARP via warp-plus
+// WARP via usque (MASQUE / HTTP-3)
 // ---------------------------------------------------------------------------
+//
+// Why not a WireGuard client (wireproxy, sing-box endpoint, warp-plus):
+//
+//   all three fail identically with
+//     Unable to update bind: operation not supported
+//   raised from the same place in wireguard-go:
+//     device.BindUpdate() -> startRouteListener() -> netlink route socket
+//   This container refuses AF_NETLINK route sockets. That code path is not
+//   optional, so every wireguard-go-based tunnel dies before its first handshake.
+//
+// usque speaks MASQUE (Connect-IP over HTTP/3), so there is no WireGuard device
+// and no netlink at all. It only needs outbound UDP for QUIC, which this host
+// has. `usque socks` gives a plain SOCKS5 listener with no root and no TUN.
+
+function usque_config_file(): string
+{
+    return state_dir() . '/usque/config.json';
+}
 
 function start_warp(): array
 {
@@ -297,54 +319,73 @@ function start_warp(): array
     }
 
     try {
-        $bin = ensure_binary('warp-plus');
+        $bin = ensure_binary('usque');
     } catch (Throwable $e) {
         $res['reason'] = $e->getMessage();
         return $res;
     }
 
-    $cache = $dir . '/warp-cache';
-    if (!@is_dir($cache)) {
-        @mkdir($cache, 0700, true);
+    $cfgDir = $dir . '/usque';
+    if (!@is_dir($cfgDir)) {
+        @mkdir($cfgDir, 0700, true);
     }
-    $tmp = $dir . '/tmp';
-    if (!@is_dir($tmp)) {
-        @mkdir($tmp, 0700, true);
+    $cfg = usque_config_file();
+    $home = $dir . '/home';
+    if (!@is_dir($home)) {
+        @mkdir($home, 0700, true);
+    }
+    $common = 'HOME=' . escapeshellarg($home)
+        . ' TMPDIR=' . escapeshellarg($dir . '/tmp');
+
+    // Register once. The config is the WARP identity, so keeping it across
+    // restarts avoids hammering the registration endpoint, which is rate
+    // limited; a container reset loses it and the next boot simply registers
+    // again.
+    $needRegister = true;
+    if (@is_file($cfg)) {
+        $parsed = json_decode((string) @file_get_contents($cfg), true);
+        if (is_array($parsed) && !empty($parsed['private_key'])) {
+            $needRegister = false;
+        }
+    }
+    if ($needRegister) {
+        $out = [];
+        $rc = 0;
+        @exec(
+            $common . ' ' . escapeshellarg($bin) . ' register -c ' . escapeshellarg($cfg) . ' 2>&1',
+            $out,
+            $rc
+        );
+        if ($rc !== 0 || !@is_file($cfg)) {
+            $res['reason'] = 'usque register failed (exit ' . $rc . '): '
+                . substr(implode(' ', $out), 0, 400);
+            zlog('usque register failed: ' . substr(implode(' ', $out), 0, 400));
+            return $res;
+        }
+        zlog('usque registered: ' . $cfg);
     }
 
-    // --bind is the SOCKS5 listener. --cache-dir holds the registered WARP
-    // profile. HOME and TMPDIR are set explicitly because a PHP-FPM worker often
-    // runs with neither, and a Go program that calls os.UserHomeDir() then has
-    // nowhere to write.
-    $args = 'HOME=' . escapeshellarg($dir)
-        . ' TMPDIR=' . escapeshellarg($tmp)
+    // `usque socks` is the SOCKS5 mode: cross-platform, no kernel module, no
+    // root, and it emulates its own user-space network stack.
+    $args = $common
         . ' ' . escapeshellarg($bin)
-        . ' --bind 127.0.0.1:' . $port
-        . ' --cache-dir ' . escapeshellarg($cache);
-    if (setting('WARP_PLUS_SCAN', '0') === '1') {
-        $args .= ' --scan';
-    }
-    $endpoint = setting('WARP_ENDPOINT', '');
-    if ($endpoint !== '') {
-        $args .= ' --endpoint ' . escapeshellarg($endpoint);
-    }
-    if (setting('WARP_IPV4_ONLY', '0') === '1') {
-        $args .= ' -4';
-    }
+        . ' socks'
+        . ' -c ' . escapeshellarg($cfg)
+        . ' -b 127.0.0.1'
+        . ' -p ' . $port
+        . ' 2>&1';
 
     $pid = spawn($args, $dir . '/warp.log');
     if ($pid === null) {
-        $res['reason'] = 'could not spawn warp-plus';
+        $res['reason'] = 'could not spawn usque';
         return $res;
     }
     @file_put_contents($dir . '/warp.pid', $pid . "\n");
     $res['pid'] = (int) $pid;
-    zlog("warp-plus pid {$pid}");
+    zlog("usque socks pid {$pid} on 127.0.0.1:{$port}");
 
-    // Registration plus the first handshake takes longer than a local process
-    // start, so allow a generous window before calling it dead.
     if (!wait_port($port, 240, 250000)) {
-        $res['reason'] = "warp-plus (pid {$pid}) never opened its SOCKS5 port {$port}; "
+        $res['reason'] = "usque (pid {$pid}) never opened its SOCKS5 port {$port}; "
             . 'see /log (warp.log)';
         return $res;
     }
@@ -413,10 +454,11 @@ function start_gateway(): array
 /**
  * Prove the tunnel carries traffic.
  *
- * A listening SOCKS port proves nothing: warp-plus opens its listener while the
- * handshake is still pending, and a failed tunnel then sends traffic out on the
- * host address. zen-direct /health reports the address it actually reached the
- * API from, so comparing that with the host address is the only honest check.
+ * A listening SOCKS port proves nothing: usque opens its listener while the
+ * MASQUE session is still being established, and a broken tunnel then sends
+ * traffic out on the host address. zen-direct /health reports the address it
+ * actually reached the API from, so comparing that with the host address is the
+ * only honest check.
  */
 function verify_tunnel(int $zenPort, float $budgetSec = 90.0): array
 {
@@ -553,9 +595,10 @@ if ($path === '/status') {
             'warp' => port_open($warpPort),
         ],
         'warp' => [
-            'mode' => 'warp-plus',
+            'mode' => 'usque-masque',
             'pid' => (int) trim((string) @file_get_contents($dir . '/warp.pid')),
-            'cacheDir' => $dir . '/warp-cache',
+            'config' => $dir . '/usque/config.json',
+            'registered' => @is_file($dir . '/usque/config.json'),
         ],
         'egress' => [
             'ip' => $egressIp,
@@ -565,7 +608,7 @@ if ($path === '/status') {
         'stateDir' => $dir,
         'files' => [
             'zen-direct' => @is_file($dir . '/zen-direct'),
-            'warp-plus' => @is_file($dir . '/warp-plus'),
+            'usque' => @is_file($dir . '/usque'),
         ],
         'booted' => @is_file($dir . '/boot.done'),
         'health' => $health,
@@ -696,8 +739,9 @@ if ($path === '/' || $path === '/index.php') {
         . "<h1>zen-node</h1><table>"
         . "<tr><td>warp (socks5)</td><td><code>{$wp}</code> 127.0.0.1:{$warpPort}</td></tr>"
         . "<tr><td>gateway</td><td><code>{$gw}</code> 127.0.0.1:{$zenPort}</td></tr>"
-        . "</table><p>First request downloads warp-plus and zen-direct, "
-        . "starts the tunnel, and verifies that traffic exits through it.</p>"
+        . "</table><p>First request downloads usque and zen-direct, registers a "
+        . "WARP identity, starts the MASQUE tunnel, and verifies that traffic "
+        . "exits through it.</p>"
         . "<p><a href=/status>/status</a> &middot; <a href=/healthz>/healthz</a>"
         . " &middot; <a href=/log>/log</a></p>";
     return;
