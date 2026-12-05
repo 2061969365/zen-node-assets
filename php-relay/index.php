@@ -682,10 +682,16 @@ $warpPort = warp_port();
 if ($path === '/healthz') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
+    $gwUp = port_open($zenPort);
+    $warpUp = port_open($warpPort);
+    // Healthy means both hops are alive. Reporting ok on the gateway alone hid a
+    // dead tunnel: zen-direct stays up, every request through a dead proxy fails,
+    // and nothing ever restarts usque.
     echo json_encode([
-        'ok' => port_open($zenPort),
+        'ok' => $gwUp && $warpUp,
         'role' => 'php-node',
-        'warp' => port_open($warpPort) ? 'listening' : 'down',
+        'gateway' => $gwUp ? 'up' : 'down',
+        'warp' => $warpUp ? 'up' : 'down',
     ], JSON_UNESCAPED_SLASHES);
     return;
 }
@@ -771,6 +777,62 @@ if ($path === '/net') {
     return;
 }
 
+if ($path === '/rotate') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+
+    // POST only, so a stray browser hit or a crawler cannot spend registrations.
+    if ($method !== 'POST') {
+        http_response_code(405);
+        header('allow: POST');
+        echo json_encode(['error' => 'use POST to rotate the WARP identity']);
+        return;
+    }
+    // Optional key. When ROTATE_KEY is set, it is required; when it is empty the
+    // endpoint stays open, which matches /v1 being open today. Set the env var to
+    // lock it down.
+    $key = setting('ROTATE_KEY', '');
+    if ($key !== '') {
+        $given = (string) ($_GET['key'] ?? '');
+        if (!hash_equals($key, $given)) {
+            http_response_code(403);
+            echo json_encode(['error' => 'bad or missing key']);
+            return;
+        }
+    }
+
+    $before = '';
+    if (port_open($zenPort)) {
+        $h = gateway_json($zenPort, '/health', 6.0);
+        if (is_array($h)) {
+            $before = (string) ($h['egress_ip'] ?? '');
+        }
+    }
+
+    $t0 = microtime(true);
+    $result = rotate_warp('manual', true);
+    $elapsed = round(microtime(true) - $t0, 1);
+
+    $after = '';
+    if (port_open($zenPort)) {
+        $h = gateway_json($zenPort, '/health', 8.0);
+        if (is_array($h)) {
+            $after = (string) ($h['egress_ip'] ?? '');
+        }
+    }
+
+    echo json_encode([
+        'ok' => $result['ok'],
+        'reason' => $result['reason'] ?? '',
+        'beforeIp' => $before,
+        'afterIp' => $after,
+        'changed' => ($before !== '' && $after !== '' && $before !== $after),
+        'elapsedSec' => $elapsed,
+        'rotations' => read_rotate_state(),
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    return;
+}
+
 if ($path === '/log') {
     header('content-type: text/plain; charset=utf-8');
     $dir = state_dir();
@@ -806,7 +868,7 @@ if ($path === '/log') {
  * receive 429 in the same second, and only one of them should perform the
  * rotation while the rest return immediately.
  */
-function rotate_warp(string $reason): array
+function rotate_warp(string $reason, bool $ignoreCooldown = false): array
 {
     $dir = state_dir();
     $lock = @fopen($dir . '/rotate.lock', 'c');
@@ -820,10 +882,13 @@ function rotate_warp(string $reason): array
     try {
         $state = read_rotate_state();
         // Guard against a tight loop: if registration itself starts failing with
-        // 429 we would otherwise hammer the endpoint on every request.
+        // 429 we would otherwise hammer the endpoint on every request. A manual
+        // trigger skips this, because it exists precisely to test the mechanism.
         $now = time();
         $cooldown = max(0, (int) setting('ROTATE_COOLDOWN_SEC', '15'));
-        if (!empty($state['lastAt']) && ($now - (int) $state['lastAt']) < $cooldown) {
+        if (!$ignoreCooldown
+            && !empty($state['lastAt'])
+            && ($now - (int) $state['lastAt']) < $cooldown) {
             return ['ok' => false, 'reason' => 'cooling down after the last rotation'];
         }
 
@@ -873,9 +938,12 @@ function write_rotate_state(array $state): void
 }
 
 if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
-    if (!port_open($zenPort)) {
+    // Both hops matter. If usque died while zen-direct stayed up, the gateway is
+    // listening but has nowhere to send traffic, so a port check on the gateway
+    // alone would serve errors forever and never repair the tunnel.
+    if (!port_open($zenPort) || !port_open($warpPort)) {
         $b = boot();
-        if (!$b['ok']) {
+        if (!$b['ok'] || !port_open($zenPort) || !port_open($warpPort)) {
             http_response_code(503);
             header('content-type: application/json; charset=utf-8');
             echo json_encode([

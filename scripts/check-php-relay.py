@@ -139,6 +139,14 @@ if 'zen_ensure_running' in src or 'zen_boot' in src or 'start_warp' in src:
         'waits for the local port': 'wait_port' in src or 'zen_alive' in src,
     })
 
+# A health check that only looks at the gateway reports ok while the tunnel is
+# dead, which is the failure this deployment already hit once.
+if 'start_warp' in src and "'/healthz'" in src:
+    CHECKS.update({
+        'healthz checks the tunnel too': "'ok' => $gwUp && $warpUp" in src,
+        'v1 checks the tunnel too': '!port_open($zenPort) || !port_open($warpPort)' in src,
+    })
+
 if "'/net'" in src:
     CHECKS.update({
         'ipv6 probe exists': 'ipv6.icanhazip.com' in src,
@@ -166,6 +174,8 @@ if 'start_warp' in src:
             '429 rotates the identity': 'rotate_warp' in src and '$upstreamStatus === 429' in src,
             'rotation is locked': 'LOCK_EX | LOCK_NB' in src,
             'rotation drops the config': 'unlink(usque_config_file())' in src,
+            'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,
+            'manual rotate can bypass cooldown': 'ignoreCooldown' in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
             'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,
