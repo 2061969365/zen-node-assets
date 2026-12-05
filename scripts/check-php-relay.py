@@ -132,11 +132,26 @@ if 'fsockopen' in src and 'HTTP/1.0' in src:
         'raw-socket forwarding': 'fsockopen' in src,
         'streams the response': True,
     })
-if 'zen_ensure_running' in src or 'zen_boot' in src:
+if 'zen_ensure_running' in src or 'zen_boot' in src or 'start_warp' in src:
     CHECKS.update({
         'spawns a background process': 'nohup' in src,
         'guards against double start': 'flock' in src,
         'waits for the local port': 'wait_port' in src or 'zen_alive' in src,
+    })
+
+# WARP path invariants. Only assert these when the file actually builds a tunnel;
+# a direct-only variant has no start_warp and must not be failed for it.
+if 'start_warp' in src:
+    CHECKS.update({
+        'tunnel client is warp-plus': "'warp-plus'" in src or '"warp-plus"' in src,
+        'socks5 listener bound': '--bind 127.0.0.1:' in src,
+        'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,
+        'HTTPS_PROXY is set': 'HTTPS_PROXY=' in src,
+        'tunnel is verified by egress ip': 'verify_tunnel' in src and 'egress_ip' in src,
+        'host ip compared': 'direct_ip' in src,
+        'leaking is reported': "'leaking'" in src,
+        'checksum pinned': 'expected_sha256' in src,
+        'no direct fallback': 'ALLOW_DIRECT_FALLBACK' not in src,
     })
 
 bad = 0

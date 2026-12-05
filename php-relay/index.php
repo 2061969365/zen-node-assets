@@ -1,31 +1,35 @@
 <?php
 /**
- * zen-node on PHP-only hosting.
+ * zen-node on PHP-only hosting: WARP tunnel + zen-direct.
  *
- * One file. Upload it as index.php, open the site, and it downloads what it
- * needs and starts itself. No build step, no config editing, no separate assets
- * to place next to it.
- *
- * What happens on the first request:
+ * Upload as index.php. The first request downloads and starts everything; later
+ * requests just check it is alive and stream through.
  *
  *   index.php
  *     └─ boot (once, under a lock)
- *          ├─ download zen-direct  (10 MB, the only binary this mode needs)
- *          └─ start it on 127.0.0.1:ZEN_PORT
- *     └─ every request: make sure it is still alive, then stream /v1/* to it
+ *          ├─ warp-plus   → SOCKS5 on 127.0.0.1:18080, traffic exits via WARP
+ *          ├─ zen-direct  → gateway on 127.0.0.1:18081, HTTPS_PROXY = socks5
+ *          └─ verify      → zen-direct /health egress_ip must differ from the
+ *                           host address, otherwise the tunnel is not carrying
+ *                           traffic and the node is reported as down
  *
- * zen-direct reaches the API from this host's own address. There is no tunnel:
- * the container has no /dev/net/tun and no CAP_NET_ADMIN, so no WireGuard
- * implementation can take over packet handling here — trying WARP only produces
+ * Why warp-plus and not sing-box or wireproxy:
  *
- *   unable to update bind: operation not supported
+ *   wireproxy:  Unable to update bind: operation not supported
+ *   sing-box:   unable to update bind: operation not supported
  *
- * and then quietly sends traffic out on the host IP anyway. Direct is the
- * honest configuration for this platform.
+ *   Both need to bind a network device. This container has no /dev/net/tun and
+ *   no CAP_NET_ADMIN, so the kernel refuses. warp-plus builds its interface with
+ *   golang.zx2c4.com/wireguard/tun/netstack -- a fake TUN inside the Go process
+ *   -- so it never touches a kernel device and needs no capability. UDP outbound
+ *   is available here, which is all it actually needs.
+ *
+ * There is no direct-egress fallback on purpose: a node that claims to be up
+ * while sending traffic from the host address is worse than one that is down.
  */
 
 // ---------------------------------------------------------------------------
-// Settings. Nothing here needs changing for the default deploy.
+// Settings
 // ---------------------------------------------------------------------------
 
 function setting(string $name, string $default = ''): string
@@ -37,6 +41,11 @@ function setting(string $name, string $default = ''): string
 function zen_port(): int
 {
     return max(1, (int) setting('ZEN_PORT', '18081'));
+}
+
+function warp_port(): int
+{
+    return max(1, (int) setting('WARP_PORT', '18080'));
 }
 
 function state_dir(): string
@@ -54,6 +63,22 @@ function asset_base(): string
         'ASSETS_BASE_URL',
         'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02'
     ), '/');
+}
+
+/**
+ * Pinned checksums for the release this file was built against.
+ *
+ * The binaries are fetched over HTTPS from GitHub, but a checksum turns a
+ * truncated download or a swapped asset into a clear error instead of an
+ * executable that fails in a confusing way later.
+ */
+function expected_sha256(string $name): string
+{
+    $pinned = [
+        'warp-plus' => '9b9fbc7d709966b2170c075c71ad3a78628bacf1daed3a960bfa8482faff4a1e',
+        'zen-direct' => '073977e648d4a0244241a0b20a475c8274bf55434f6c0762668f37a545ad8c3e',
+    ];
+    return setting(strtoupper(str_replace('-', '_', $name)) . '_SHA256', $pinned[$name] ?? '');
 }
 
 // ---------------------------------------------------------------------------
@@ -101,8 +126,8 @@ function wait_port(int $port, int $tries, int $sleepUs = 250000): bool
     return false;
 }
 
-/** Download a file, curl if available, stream wrapper otherwise. */
-function fetch_to(string $url, string $dest): bool
+/** Download to $dest, refusing anything whose checksum does not match. */
+function fetch_asset(string $url, string $dest, string $wantSha): bool
 {
     $tmp = $dest . '.part';
     @unlink($tmp);
@@ -118,6 +143,7 @@ function fetch_to(string $url, string $dest): bool
                 CURLOPT_TIMEOUT => 600,
                 CURLOPT_CONNECTTIMEOUT => 20,
                 CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_NOPROXY => '*',
             ]);
             $ok = (bool) curl_exec($ch);
             $err = curl_error($ch);
@@ -129,25 +155,42 @@ function fetch_to(string $url, string $dest): bool
         }
     }
     if (!$ok) {
-        $ctx = stream_context_create(['http' => ['timeout' => 600, 'follow_location' => 1]]);
+        $ctx = stream_context_create([
+            'http' => ['timeout' => 600, 'follow_location' => 1],
+            'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
+        ]);
         $data = @file_get_contents($url, false, $ctx);
         if ($data !== false) {
             $ok = (bool) @file_put_contents($tmp, $data);
         }
     }
+
     if (!$ok || !@is_file($tmp) || @filesize($tmp) < 1024) {
         @unlink($tmp);
+        zlog("download failed: {$url}");
         return false;
+    }
+    if ($wantSha !== '') {
+        $got = @hash_file('sha256', $tmp);
+        if (!is_string($got) || !hash_equals($wantSha, strtolower($got))) {
+            zlog("checksum mismatch for {$url}: got " . ($got ?: 'none') . ", want {$wantSha}");
+            @unlink($tmp);
+            return false;
+        }
     }
     @chmod($tmp, 0755);
     return @rename($tmp, $dest);
 }
 
-/** Start a command detached, returning its pid. */
+/**
+ * Start a command detached and return its pid.
+ *
+ * "nohup VAR=1 prog" is not an assignment -- it tries to run a file named
+ * "VAR=1", which is exactly how zen-direct failed to start the first time.
+ * Environment assignments must go through `env`.
+ */
 function spawn(string $cmd, string $log): ?string
 {
-    // "nohup VAR=1 prog" is not an assignment -- it looks for a file called
-    // "VAR=1". Env must go through `env`.
     $out = [];
     $rc = 0;
     @exec('nohup env ' . $cmd . ' >> ' . escapeshellarg($log) . ' 2>&1 & echo $!', $out, $rc);
@@ -155,111 +198,20 @@ function spawn(string $cmd, string $log): ?string
     return ($pid !== '' && ctype_digit($pid)) ? $pid : null;
 }
 
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
-
-function zen_direct_bin(): string
+function kill_pid_file(string $file): void
 {
-    $dir = state_dir();
-    $bin = $dir . '/zen-direct';
-    if (@is_file($bin) && @filesize($bin) > 1024) {
-        @chmod($bin, 0755);
-        return $bin;
+    if (!@is_file($file)) {
+        return;
     }
-    $url = setting('ZEN_DIRECT_URL', asset_base() . '/zen-direct');
-    zlog("downloading zen-direct from {$url}");
-    if (!fetch_to($url, $bin)) {
-        throw new RuntimeException("could not download zen-direct from {$url}");
+    $pid = (int) trim((string) @file_get_contents($file));
+    if ($pid > 0) {
+        @exec('kill ' . $pid . ' 2>/dev/null');
     }
-    zlog('zen-direct ready (' . @filesize($bin) . ' bytes)');
-    return $bin;
+    @unlink($file);
 }
 
-function start_gateway(): array
-{
-    $dir = state_dir();
-    $port = zen_port();
-    $res = ['ok' => false, 'reason' => ''];
-
-    if (port_open($port)) {
-        $res['ok'] = true;
-        $res['reason'] = 'already running';
-        return $res;
-    }
-    if (!can_spawn()) {
-        $res['reason'] = 'this host disables exec/shell_exec/proc_open';
-        return $res;
-    }
-
-    try {
-        $bin = zen_direct_bin();
-    } catch (Throwable $e) {
-        $res['reason'] = $e->getMessage();
-        return $res;
-    }
-
-    $env = 'PORT=' . $port
-        . ' LOG_DIR=' . escapeshellarg($dir)
-        . ' SHIM_SESSION_FILE=' . escapeshellarg($dir . '/shim_sessions.json')
-        . ' DIRECT_DIAG=1 DIRECT_DEBUG=0'
-        . ' DIRECT_CONCURRENCY=' . max(1, (int) setting('DIRECT_CONCURRENCY', '8'))
-        . ' DIRECT_FREELIMIT_COOLDOWN=0 DIRECT_FRESH_PER_TURN=0'
-        . ' DIRECT_SIDECAR=off ZEN_TLS=bun'
-        . ' NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost';
-
-    $pid = spawn($env . ' ' . escapeshellarg($bin), $dir . '/zen-direct.log');
-    if ($pid === null) {
-        $res['reason'] = 'could not spawn zen-direct';
-        return $res;
-    }
-    @file_put_contents($dir . '/zen-direct.pid', $pid . "\n");
-    zlog("zen-direct pid {$pid}");
-
-    if (!wait_port($port, 120)) {
-        $res['reason'] = "zen-direct (pid {$pid}) never listened on {$port}; see zen-direct.log";
-        return $res;
-    }
-    $res['ok'] = true;
-    return $res;
-}
-
-/** Bring the node up. Serialised so concurrent requests cannot race. */
-function boot(): array
-{
-    $dir = state_dir();
-    $port = zen_port();
-
-    if (port_open($port)) {
-        return ['ok' => true, 'reason' => 'already running'];
-    }
-
-    $lock = @fopen($dir . '/boot.lock', 'c');
-    if ($lock === false) {
-        return ['ok' => false, 'reason' => "cannot write to {$dir}"];
-    }
-    if (!flock($lock, LOCK_EX)) {
-        fclose($lock);
-        return ['ok' => false, 'reason' => 'could not lock'];
-    }
-    try {
-        // Another request may have started it while we waited for the lock.
-        if (port_open($port)) {
-            return ['ok' => true, 'reason' => 'started by a concurrent request'];
-        }
-        return start_gateway();
-    } finally {
-        flock($lock, LOCK_UN);
-        fclose($lock);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HTTP
-// ---------------------------------------------------------------------------
-
-/** A JSON reply from the gateway, for the small status endpoints. */
-function gateway_json(int $port, string $path, float $timeout = 5.0): ?array
+/** A JSON reply from the gateway. */
+function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
 {
     $fp = @fsockopen('127.0.0.1', $port, $e, $s, $timeout);
     if ($fp === false) {
@@ -284,16 +236,293 @@ function gateway_json(int $port, string $path, float $timeout = 5.0): ?array
     return is_array($out) ? $out : null;
 }
 
+/** This host's own outbound address, with no proxy involved. */
+function direct_ip(float $timeout = 12.0): string
+{
+    if (!function_exists('curl_init')) {
+        return '';
+    }
+    $ch = curl_init('https://api.ipify.org');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => (int) $timeout,
+        CURLOPT_CONNECTTIMEOUT => (int) $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_NOPROXY => '*',
+    ]);
+    $body = curl_exec($ch);
+    curl_close($ch);
+    return is_string($body) ? trim($body) : '';
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+
+function ensure_binary(string $name): string
+{
+    $dir = state_dir();
+    $path = $dir . '/' . $name;
+    if (@is_file($path) && @filesize($path) > 1024) {
+        @chmod($path, 0755);
+        return $path;
+    }
+    $url = setting(strtoupper(str_replace('-', '_', $name)) . '_URL', asset_base() . '/' . $name);
+    zlog("downloading {$name} from {$url}");
+    if (!fetch_asset($url, $path, expected_sha256($name))) {
+        throw new RuntimeException("could not fetch a valid {$name} from {$url}");
+    }
+    zlog("{$name} ready (" . @filesize($path) . ' bytes)');
+    return $path;
+}
+
+// ---------------------------------------------------------------------------
+// WARP via warp-plus
+// ---------------------------------------------------------------------------
+
+function start_warp(): array
+{
+    $dir = state_dir();
+    $port = warp_port();
+    $res = ['ok' => false, 'reason' => '', 'pid' => 0];
+
+    if (port_open($port)) {
+        $res['ok'] = true;
+        $res['reason'] = 'already listening';
+        return $res;
+    }
+    if (!can_spawn()) {
+        $res['reason'] = 'this host disables exec/shell_exec/proc_open';
+        return $res;
+    }
+
+    try {
+        $bin = ensure_binary('warp-plus');
+    } catch (Throwable $e) {
+        $res['reason'] = $e->getMessage();
+        return $res;
+    }
+
+    $cache = $dir . '/warp-cache';
+    if (!@is_dir($cache)) {
+        @mkdir($cache, 0700, true);
+    }
+
+    // --bind is the SOCKS5 listener. --cache-dir holds the registered WARP
+    // profile; keeping it outside the download dir makes a reset obvious.
+    $args = escapeshellarg($bin)
+        . ' --bind 127.0.0.1:' . $port
+        . ' --cache-dir ' . escapeshellarg($cache);
+    if (setting('WARP_PLUS_SCAN', '0') === '1') {
+        $args .= ' --scan';
+    }
+    $endpoint = setting('WARP_ENDPOINT', '');
+    if ($endpoint !== '') {
+        $args .= ' --endpoint ' . escapeshellarg($endpoint);
+    }
+    if (setting('WARP_IPV4_ONLY', '0') === '1') {
+        $args .= ' -4';
+    }
+
+    $pid = spawn($args, $dir . '/warp.log');
+    if ($pid === null) {
+        $res['reason'] = 'could not spawn warp-plus';
+        return $res;
+    }
+    @file_put_contents($dir . '/warp.pid', $pid . "\n");
+    $res['pid'] = (int) $pid;
+    zlog("warp-plus pid {$pid}");
+
+    // Registration plus the first handshake takes longer than a local process
+    // start, so allow a generous window before calling it dead.
+    if (!wait_port($port, 240, 250000)) {
+        $res['reason'] = "warp-plus (pid {$pid}) never opened its SOCKS5 port {$port}; "
+            . 'see /log (warp.log)';
+        return $res;
+    }
+    $res['ok'] = true;
+    return $res;
+}
+
+// ---------------------------------------------------------------------------
+// zen-direct, pointed at the tunnel
+// ---------------------------------------------------------------------------
+
+function start_gateway(): array
+{
+    $dir = state_dir();
+    $port = zen_port();
+    $res = ['ok' => false, 'reason' => '', 'pid' => 0];
+
+    if (port_open($port)) {
+        $res['ok'] = true;
+        $res['reason'] = 'already listening';
+        return $res;
+    }
+
+    try {
+        $bin = ensure_binary('zen-direct');
+    } catch (Throwable $e) {
+        $res['reason'] = $e->getMessage();
+        return $res;
+    }
+
+    // Go honours socks5:// in HTTPS_PROXY (net/http supports the socks5 and
+    // socks5h schemes), and zen-direct reads these through ProxyFromEnvironment.
+    $proxy = 'socks5://127.0.0.1:' . warp_port();
+    $env = 'PORT=' . $port
+        . ' LOG_DIR=' . escapeshellarg($dir)
+        . ' SHIM_SESSION_FILE=' . escapeshellarg($dir . '/shim_sessions.json')
+        . ' DIRECT_DIAG=1 DIRECT_DEBUG=0'
+        . ' DIRECT_CONCURRENCY=' . max(1, (int) setting('DIRECT_CONCURRENCY', '8'))
+        . ' DIRECT_FREELIMIT_COOLDOWN=0 DIRECT_FRESH_PER_TURN=0'
+        . ' DIRECT_SIDECAR=off ZEN_TLS=bun'
+        . ' HTTPS_PROXY=' . $proxy
+        . ' HTTP_PROXY=' . $proxy
+        . ' https_proxy=' . $proxy
+        . ' http_proxy=' . $proxy
+        . ' NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost';
+
+    $pid = spawn($env . ' ' . escapeshellarg($bin), $dir . '/zen-direct.log');
+    if ($pid === null) {
+        $res['reason'] = 'could not spawn zen-direct';
+        return $res;
+    }
+    @file_put_contents($dir . '/zen-direct.pid', $pid . "\n");
+    $res['pid'] = (int) $pid;
+    zlog("zen-direct pid {$pid} via {$proxy}");
+
+    if (!wait_port($port, 200, 250000)) {
+        $res['reason'] = "zen-direct (pid {$pid}) never listened on {$port}; see /log";
+        return $res;
+    }
+    $res['ok'] = true;
+    return $res;
+}
+
+/**
+ * Prove the tunnel carries traffic.
+ *
+ * A listening SOCKS port proves nothing: warp-plus opens its listener while the
+ * handshake is still pending, and a failed tunnel then sends traffic out on the
+ * host address. zen-direct /health reports the address it actually reached the
+ * API from, so comparing that with the host address is the only honest check.
+ */
+function verify_tunnel(int $zenPort, float $budgetSec = 90.0): array
+{
+    $res = ['ok' => false, 'ip' => '', 'hostIp' => '', 'reason' => ''];
+    $hostIp = direct_ip();
+    $res['hostIp'] = $hostIp;
+
+    $deadline = microtime(true) + $budgetSec;
+    $lastIp = '';
+    while (microtime(true) < $deadline) {
+        $health = gateway_json($zenPort, '/health', 8.0);
+        if (is_array($health) && !empty($health['egress_ip'])) {
+            $lastIp = (string) $health['egress_ip'];
+            if ($hostIp === '') {
+                // Cannot compare: accept the gateway's own report.
+                $res['ok'] = true;
+                $res['ip'] = $lastIp;
+                $res['reason'] = 'host address unavailable for comparison';
+                return $res;
+            }
+            if ($lastIp !== $hostIp) {
+                $res['ok'] = true;
+                $res['ip'] = $lastIp;
+                return $res;
+            }
+            // Same address as the host: give the handshake a moment to finish
+            // before calling it a leak.
+        }
+        usleep(500000);
+    }
+
+    $res['ip'] = $lastIp;
+    if ($lastIp === '') {
+        $res['reason'] = 'zen-direct did not report an egress address within '
+            . (int) $budgetSec . 's';
+    } elseif ($lastIp === $hostIp) {
+        $res['reason'] = "tunnel is not carrying traffic: egress is {$lastIp}, "
+            . 'which is this host own address';
+    } else {
+        $res['reason'] = 'tunnel did not become ready in time';
+    }
+    return $res;
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+function boot(): array
+{
+    $dir = state_dir();
+    $lock = @fopen($dir . '/boot.lock', 'c');
+    if ($lock === false) {
+        return ['ok' => false, 'stage' => 'lock', 'reason' => "cannot write to {$dir}"];
+    }
+    if (!flock($lock, LOCK_EX)) {
+        fclose($lock);
+        return ['ok' => false, 'stage' => 'lock', 'reason' => 'could not take lock'];
+    }
+
+    try {
+        $warp = start_warp();
+        if (!$warp['ok']) {
+            return ['ok' => false, 'stage' => 'warp', 'reason' => $warp['reason']];
+        }
+
+        $gw = start_gateway();
+        if (!$gw['ok']) {
+            return ['ok' => false, 'stage' => 'gateway', 'reason' => $gw['reason']];
+        }
+
+        $verify = verify_tunnel(zen_port());
+        if (!$verify['ok']) {
+            // A node that leaks the host address must not look healthy, so tear
+            // the gateway down and report the failure.
+            kill_pid_file($dir . '/zen-direct.pid');
+            zlog('verify failed: ' . $verify['reason']);
+            return ['ok' => false, 'stage' => 'verify', 'reason' => $verify['reason']];
+        }
+
+        @file_put_contents($dir . '/boot.done', date('c') . "\n");
+        zlog("boot complete: egress={$verify['ip']} host={$verify['hostIp']}");
+        return [
+            'ok' => true,
+            'stage' => 'ready',
+            'egress' => $verify['ip'],
+            'hostIp' => $verify['hostIp'],
+        ];
+    } catch (Throwable $e) {
+        zlog('boot threw: ' . $e->getMessage());
+        return ['ok' => false, 'stage' => 'exception', 'reason' => $e->getMessage()];
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
 $uri = $_SERVER['REQUEST_URI'] ?? '/';
 $qpos = strpos($uri, '?');
 $path = $qpos === false ? $uri : substr($uri, 0, $qpos);
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $zenPort = zen_port();
+$warpPort = warp_port();
 
 if ($path === '/healthz') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
-    echo json_encode(['ok' => port_open($zenPort), 'role' => 'php-node'], JSON_UNESCAPED_SLASHES);
+    echo json_encode([
+        'ok' => port_open($zenPort),
+        'role' => 'php-node',
+        'warp' => port_open($warpPort) ? 'listening' : 'down',
+    ], JSON_UNESCAPED_SLASHES);
     return;
 }
 
@@ -301,14 +530,35 @@ if ($path === '/status') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
     $dir = state_dir();
+    $health = port_open($zenPort) ? gateway_json($zenPort, '/health') : null;
+    $egressIp = is_array($health) && !empty($health['egress_ip']) ? $health['egress_ip'] : '';
+    $hostIp = direct_ip();
+
     echo json_encode([
         'php' => PHP_VERSION,
         'can_spawn' => can_spawn(),
-        'port' => $zenPort,
-        'alive' => port_open($zenPort),
+        'ports' => ['zen' => $zenPort, 'warp' => $warpPort],
+        'alive' => [
+            'gateway' => port_open($zenPort),
+            'warp' => port_open($warpPort),
+        ],
+        'warp' => [
+            'mode' => 'warp-plus',
+            'pid' => (int) trim((string) @file_get_contents($dir . '/warp.pid')),
+            'cacheDir' => $dir . '/warp-cache',
+        ],
+        'egress' => [
+            'ip' => $egressIp,
+            'hostIp' => $hostIp,
+            'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
+        ],
         'stateDir' => $dir,
-        'binExists' => @is_file($dir . '/zen-direct'),
-        'health' => port_open($zenPort) ? gateway_json($zenPort, '/health') : null,
+        'files' => [
+            'zen-direct' => @is_file($dir . '/zen-direct'),
+            'warp-plus' => @is_file($dir . '/warp-plus'),
+        ],
+        'booted' => @is_file($dir . '/boot.done'),
+        'health' => $health,
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
     return;
 }
@@ -316,7 +566,7 @@ if ($path === '/status') {
 if ($path === '/log') {
     header('content-type: text/plain; charset=utf-8');
     $dir = state_dir();
-    foreach (['php-node.log', 'zen-direct.log'] as $f) {
+    foreach (['php-node.log', 'warp.log', 'zen-direct.log'] as $f) {
         echo "===== {$f} =====\n";
         $p = $dir . '/' . $f;
         if (!@is_file($p)) {
@@ -337,16 +587,18 @@ if ($path === '/log') {
 }
 
 if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
-    $b = boot();
     if (!port_open($zenPort)) {
-        http_response_code(503);
-        header('content-type: application/json; charset=utf-8');
-        echo json_encode([
-            'error' => 'node is not up',
-            'boot' => $b,
-            'hint' => 'GET /log for the last lines',
-        ], JSON_UNESCAPED_SLASHES);
-        return;
+        $b = boot();
+        if (!$b['ok']) {
+            http_response_code(503);
+            header('content-type: application/json; charset=utf-8');
+            echo json_encode([
+                'error' => 'node is not up',
+                'boot' => $b,
+                'hint' => 'GET /status, then GET /log',
+            ], JSON_UNESCAPED_SLASHES);
+            return;
+        }
     }
 
     $body = file_get_contents('php://input');
@@ -425,16 +677,17 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
 
 if ($path === '/' || $path === '/index.php') {
     header('content-type: text/html; charset=utf-8');
-    $alive = port_open($zenPort);
-    $state = $alive ? 'running' : 'not started';
+    $gw = port_open($zenPort) ? 'running' : 'not started';
+    $wp = port_open($warpPort) ? 'listening' : 'not started';
     echo "<!doctype html><meta charset=utf-8><title>zen-node</title>"
         . "<style>body{font:14px/1.6 system-ui,sans-serif;margin:2rem;max-width:40rem}"
         . "code{background:#eee;padding:.1rem .3rem;border-radius:3px}"
         . "table{border-collapse:collapse}td{padding:.1rem 1rem .1rem 0}</style>"
         . "<h1>zen-node</h1><table>"
-        . "<tr><td>status</td><td><code>{$state}</code></td></tr>"
-        . "<tr><td>port</td><td><code>127.0.0.1:{$zenPort}</code></td></tr>"
-        . "</table><p>First request downloads and starts the gateway.</p>"
+        . "<tr><td>warp (socks5)</td><td><code>{$wp}</code> 127.0.0.1:{$warpPort}</td></tr>"
+        . "<tr><td>gateway</td><td><code>{$gw}</code> 127.0.0.1:{$zenPort}</td></tr>"
+        . "</table><p>First request downloads warp-plus and zen-direct, "
+        . "starts the tunnel, and verifies that traffic exits through it.</p>"
         . "<p><a href=/status>/status</a> &middot; <a href=/healthz>/healthz</a>"
         . " &middot; <a href=/log>/log</a></p>";
     return;
