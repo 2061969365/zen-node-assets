@@ -12,12 +12,12 @@
  *
  *   index.php (per request)
  *     └─ boot, once, guarded by a lock:
- *          ├─ download zen-direct, wireproxy, wgcf
+ *          ├─ download zen-direct, sing-box, wgcf
  *          ├─ wgcf register --accept-tos   → a fresh WARP identity
  *          ├─ wgcf generate               → WireGuard profile
- *          ├─ wireproxy -c wireproxy.conf → HTTP proxy on 127.0.0.1:18080
+ *          ├─ sing-box run warp.json      → WARP endpoint, HTTP inbound :18080
  *          └─ zen-direct                  → gateway on 127.0.0.1:18081,
- *                                            HTTPS_PROXY → wireproxy
+ *                                            HTTPS_PROXY → sing-box
  *     └─ /v1/*  streamed to zen-direct
  *
  * Every request re-checks that both processes are alive and restarts them if
@@ -193,51 +193,126 @@ function ensure_binary(string $name): string
 }
 
 // ---------------------------------------------------------------------------
-// WARP: wgcf registers, wireproxy carries
+// WARP: wgcf registers, sing-box carries
 // ---------------------------------------------------------------------------
 
-function build_wireproxy_conf(string $profileText, int $listenPort): string
+/**
+ * Build a sing-box config that carries WARP.
+ *
+ * sing-box is used instead of wireproxy because wireproxy's wireguard-go backend
+ * tries to create a TUN interface and fails on a container without
+ * CAP_NET_ADMIN:
+ *
+ *   ERROR: Unable to update bind: operation not supported
+ *   DEBUG: Interface state was Down, requested Up, now Down
+ *
+ * sing-box's `wireguard` endpoint (system:false) does the same thing entirely in
+ * userspace -- it reads and writes the UDP socket directly -- so it needs no
+ * capability at all. UDP itself was never the problem here.
+ */
+function build_singbox_config(string $profileText, int $listenPort): string
 {
-    // wgcf's profile is an ini with [Interface] and [Peer]. wireproxy wants the
-    // same keys plus a [http] section, and refuses to start if Address is
-    // missing -- so verify rather than emit a config that dies on test.
-    $out = '';
-    $haveAddr = false;
+    $section = '';
+    $iface = [];
+    $peer = [];
     foreach (preg_split('/\R/', $profileText) as $line) {
         $t = trim($line);
         if ($t === '' || $t[0] === '#' || $t[0] === ';') {
             continue;
         }
-        if (preg_match('/^Address\s*=/i', $t)) {
-            $haveAddr = true;
-            // wgcf may emit both v4 and v6 on one line; wireproxy wants one
-            // Address per line.
-            $val = trim(substr($t, strpos($t, '=') + 1));
-            foreach (preg_split('/\s*,\s*/', $val) as $one) {
-                if ($one !== '') {
-                    $out .= 'Address = ' . $one . "\n";
-                }
-            }
+        if (preg_match('/^\[(\w+)\]/', $t, $m)) {
+            $section = strtolower($m[1]);
             continue;
         }
-        if (preg_match('/^\[(Interface|Peer)\]/i', $t)) {
-            $out .= $t . "\n";
+        if (!preg_match('/^([A-Za-z]+)\s*=\s*(.+)$/', $t, $m)) {
             continue;
         }
-        if (preg_match('/^(PrivateKey|PublicKey|Endpoint|DNS|MTU|AllowedIPs|PersistentKeepalive)\s*=/i', $t)) {
-            $out .= $t . "\n";
-            continue;
+        $key = strtolower($m[1]);
+        $val = trim($m[2]);
+        if ($section === 'interface') {
+            $iface[$key] = $val;
+        } elseif ($section === 'peer') {
+            $peer[$key] = $val;
         }
     }
-    if (!$haveAddr) {
+
+    if (empty($iface['privatekey'])) {
+        throw new RuntimeException('wgcf profile has no PrivateKey');
+    }
+    if (empty($peer['publickey'])) {
+        throw new RuntimeException('wgcf profile has no Peer PublicKey');
+    }
+
+    // Address may be "v4, v6" on one line; sing-box wants a list.
+    $addresses = [];
+    foreach (preg_split('/\s*,\s*/', (string) ($iface['address'] ?? '')) as $a) {
+        $a = trim($a);
+        if ($a !== '') {
+            $addresses[] = $a;
+        }
+    }
+    if (empty($addresses)) {
         throw new RuntimeException('wgcf profile has no Address');
     }
-    // Force the endpoint we were told to use; wgcf's own default is the same
-    // host, but a platform may need a specific one.
-    $out = preg_replace('/^Endpoint\s*=.*$/mi', '', $out);
-    $out .= 'Endpoint = ' . warp_endpoint() . "\n";
-    $out .= "\n[http]\nBindAddress = 127.0.0.1:" . $listenPort . "\n";
-    return $out;
+
+    $allowed = [];
+    foreach (preg_split('/\s*,\s*/', (string) ($peer['allowedips'] ?? '0.0.0.0/0,::/0')) as $a) {
+        $a = trim($a);
+        if ($a !== '') {
+            $allowed[] = $a;
+        }
+    }
+
+    // Peer endpoint: prefer the explicit WARP_ENDPOINT so a platform that only
+    // reaches the anycast address is not left resolving a hostname.
+    $endpoint = warp_endpoint();
+    $host = $endpoint;
+    $port = 2408;
+    if (preg_match('/^\[?([^\]]+?)\]?:(\d+)$/', $endpoint, $m)) {
+        $host = $m[1];
+        $port = (int) $m[2];
+    }
+
+    $wg = [
+        'type' => 'wireguard',
+        'tag' => 'warp',
+        // The whole point: no TUN, no kernel interface, no CAP_NET_ADMIN.
+        'system' => false,
+        'address' => $addresses,
+        'private_key' => (string) $iface['privatekey'],
+        'peers' => [[
+            'address' => $host,
+            'port' => $port,
+            'public_key' => (string) $peer['publickey'],
+            'allowed_ips' => $allowed,
+            'persistent_keepalive_interval' => 25,
+        ]],
+        'mtu' => (int) ($iface['mtu'] ?? 1280),
+    ];
+
+    $cfg = [
+        'log' => ['level' => 'info'],
+        'dns' => [
+            'servers' => [[
+                'type' => 'https',
+                'tag' => 'dns-remote',
+                'server' => cfg('WARP_DNS', '1.1.1.1'),
+                'detour' => 'warp',
+            ]],
+            'final' => 'dns-remote',
+            'strategy' => 'prefer_ipv4',
+        ],
+        'endpoints' => [$wg],
+        'inbounds' => [[
+            'type' => 'mixed',
+            'tag' => 'in',
+            'listen' => '127.0.0.1',
+            'listen_port' => $listenPort,
+        ]],
+        'outbounds' => [['type' => 'direct', 'tag' => 'direct']],
+        'route' => ['final' => 'warp'],
+    ];
+    return json_encode($cfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
 }
 
 function start_warp(int $egressPort): array
@@ -245,14 +320,14 @@ function start_warp(int $egressPort): array
     $dir = state_dir();
     $res = ['ok' => false, 'reason' => ''];
 
-    $wireproxy = ensure_binary('wireproxy');
+    $singbox = ensure_binary('sing-box');
     $wgcf = ensure_binary('wgcf');
 
     $account = $dir . '/wgcf-account.toml';
     $profile = $dir . '/wgcf-profile.conf';
-    $conf = $dir . '/wireproxy.conf';
+    $conf = $dir . '/warp.json';
 
-    // A fresh identity each boot. The WARP free tier is metered per account, so
+    // A fresh identity each boot: the WARP free tier is metered per account, and
     // reusing a spent one is what produces "it worked yesterday".
     @unlink($account);
     @unlink($profile);
@@ -274,7 +349,7 @@ function start_warp(int $egressPort): array
         return $res;
     }
     try {
-        $confText = build_wireproxy_conf($profileText, $egressPort);
+        $confText = build_singbox_config($profileText, $egressPort);
     } catch (Throwable $e) {
         $res['reason'] = $e->getMessage();
         return $res;
@@ -282,12 +357,11 @@ function start_warp(int $egressPort): array
     @file_put_contents($conf, $confText);
     @chmod($conf, 0600);
 
-    // Config test before committing to a background process: wireproxy -n parses
-    // and exits, which turns a bad profile into a clear error instead of a
-    // process that dies 200 ms later and looks like a tunnel outage.
-    list($rc, $out) = sh(escapeshellarg($wireproxy) . ' -n -c ' . escapeshellarg($conf));
+    // Parse-check before spawning: a bad config becomes a clear error instead of
+    // a process that dies 200 ms later and reads like a tunnel outage.
+    list($rc, $out) = sh(escapeshellarg($singbox) . ' check -c ' . escapeshellarg($conf));
     if ($rc !== 0) {
-        $res['reason'] = "wireproxy configtest exited {$rc}: " . substr($out, 0, 300);
+        $res['reason'] = "sing-box check exited {$rc}: " . substr($out, 0, 300);
         return $res;
     }
 
@@ -296,14 +370,17 @@ function start_warp(int $egressPort): array
         $res['reason'] = 'already listening';
         return $res;
     }
-    $pid = spawn_bg(escapeshellarg($wireproxy) . ' -c ' . escapeshellarg($conf), $dir . '/wireproxy.log');
+    $pid = spawn_bg(
+        escapeshellarg($singbox) . ' run -c ' . escapeshellarg($conf),
+        $dir . '/warp.log'
+    );
     if ($pid === null) {
-        $res['reason'] = 'could not spawn wireproxy';
+        $res['reason'] = 'could not spawn sing-box';
         return $res;
     }
-    @file_put_contents($dir . '/wireproxy.pid', $pid . "\n");
-    if (!wait_port($egressPort, 60, 250000)) {
-        $res['reason'] = "wireproxy started (pid {$pid}) but never listened on {$egressPort}";
+    @file_put_contents($dir . '/warp.pid', $pid . "\n");
+    if (!wait_port($egressPort, 80, 250000)) {
+        $res['reason'] = "sing-box started (pid {$pid}) but never listened on {$egressPort}";
         return $res;
     }
     $res['ok'] = true;
@@ -480,9 +557,9 @@ if ($pathOnly === '/status') {
         'stateDir' => $dir,
         'files' => [
             'zen-direct' => @is_file($dir . '/zen-direct'),
-            'wireproxy' => @is_file($dir . '/wireproxy'),
+            'sing-box' => @is_file($dir . '/sing-box'),
             'wgcf' => @is_file($dir . '/wgcf'),
-            'wireproxy.conf' => @is_file($dir . '/wireproxy.conf'),
+            'warp.json' => @is_file($dir . '/warp.json'),
         ],
         'booted' => @is_file($dir . '/boot.done'),
         'health' => $health,
@@ -621,12 +698,12 @@ if ($pathOnly === '/diag') {
 
     echo json_encode([
         'udp' => $udp,
-        'wireproxyLog' => $tail($dir . '/wireproxy.log'),
+        'warpLog' => $tail($dir . '/warp.log'),
         'zenLog' => $tail($dir . '/zen-direct.log', 20),
         'phpLog' => $tail($dir . '/php-node.log', 30),
         'wgcfLog' => $tail($dir . '/wgcf.log', 10),
-        'conf' => @is_file($dir . '/wireproxy.conf')
-            ? preg_split('/\R/', (string) @file_get_contents($dir . '/wireproxy.conf'))
+        'conf' => @is_file($dir . '/warp.json')
+            ? preg_split('/\R/', (string) @file_get_contents($dir . '/warp.json'))
             : ['missing' => true],
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR), "\n";
     return;
