@@ -307,10 +307,18 @@ function start_warp(): array
     if (!@is_dir($cache)) {
         @mkdir($cache, 0700, true);
     }
+    $tmp = $dir . '/tmp';
+    if (!@is_dir($tmp)) {
+        @mkdir($tmp, 0700, true);
+    }
 
     // --bind is the SOCKS5 listener. --cache-dir holds the registered WARP
-    // profile; keeping it outside the download dir makes a reset obvious.
-    $args = escapeshellarg($bin)
+    // profile. HOME and TMPDIR are set explicitly because a PHP-FPM worker often
+    // runs with neither, and a Go program that calls os.UserHomeDir() then has
+    // nowhere to write.
+    $args = 'HOME=' . escapeshellarg($dir)
+        . ' TMPDIR=' . escapeshellarg($tmp)
+        . ' ' . escapeshellarg($bin)
         . ' --bind 127.0.0.1:' . $port
         . ' --cache-dir ' . escapeshellarg($cache);
     if (setting('WARP_PLUS_SCAN', '0') === '1') {
@@ -370,7 +378,9 @@ function start_gateway(): array
     // Go honours socks5:// in HTTPS_PROXY (net/http supports the socks5 and
     // socks5h schemes), and zen-direct reads these through ProxyFromEnvironment.
     $proxy = 'socks5://127.0.0.1:' . warp_port();
-    $env = 'PORT=' . $port
+    $env = 'HOME=' . escapeshellarg($dir)
+        . ' TMPDIR=' . escapeshellarg($dir . '/tmp')
+        . ' PORT=' . $port
         . ' LOG_DIR=' . escapeshellarg($dir)
         . ' SHIM_SESSION_FILE=' . escapeshellarg($dir . '/shim_sessions.json')
         . ' DIRECT_DIAG=1 DIRECT_DEBUG=0'
