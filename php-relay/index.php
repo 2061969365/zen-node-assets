@@ -578,6 +578,60 @@ if ($pathOnly === '/v1' || strncmp($pathOnly, '/v1/', 4) === 0) {
     return;
 }
 
+if ($pathOnly === '/diag') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+    $dir = state_dir();
+
+    $tail = static function (string $file, int $lines = 40): array {
+        if (!@is_file($file)) {
+            return ['missing' => true];
+        }
+        $size = @filesize($file) ?: 0;
+        $fp = @fopen($file, 'rb');
+        if ($fp === false) {
+            return ['unreadable' => true];
+        }
+        $read = min($size, 16384);
+        fseek($fp, max(0, $size - $read));
+        $data = fread($fp, $read);
+        fclose($fp);
+        $all = preg_split('/\R/', (string) $data);
+        return ['bytes' => $size, 'tail' => array_slice($all, -$lines)];
+    };
+
+    $udp = [];
+    foreach (['162.159.192.1:2408', '162.159.193.10:2408'] as $t) {
+        list($h, $p) = explode(':', $t);
+        $one = ['target' => $t, 'socket' => false, 'sent' => 0, 'error' => ''];
+        $s = @stream_socket_client("udp://{$h}:{$p}", $en, $es, 2);
+        if ($s === false) {
+            $one['error'] = $es !== '' ? $es : ('errno ' . $en);
+        } else {
+            $one['socket'] = true;
+            $n = @fwrite($s, "\x01\x00\x00\x00" . str_repeat("\x00", 144));
+            $one['sent'] = is_int($n) ? $n : 0;
+            if ($one['sent'] === 0) {
+                $one['error'] = 'fwrite failed';
+            }
+            @fclose($s);
+        }
+        $udp[] = $one;
+    }
+
+    echo json_encode([
+        'udp' => $udp,
+        'wireproxyLog' => $tail($dir . '/wireproxy.log'),
+        'zenLog' => $tail($dir . '/zen-direct.log', 20),
+        'phpLog' => $tail($dir . '/php-node.log', 30),
+        'wgcfLog' => $tail($dir . '/wgcf.log', 10),
+        'conf' => @is_file($dir . '/wireproxy.conf')
+            ? preg_split('/\R/', (string) @file_get_contents($dir . '/wireproxy.conf'))
+            : ['missing' => true],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_PARTIAL_OUTPUT_ON_ERROR), "\n";
+    return;
+}
+
 if ($pathOnly === '/' || $pathOnly === '/index.php') {
     header('content-type: text/html; charset=utf-8');
     $g = tcp_alive($zenPort) ? 'up' : 'down';
