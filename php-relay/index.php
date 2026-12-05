@@ -164,7 +164,11 @@ function wait_port(int $port, int $tries, int $sleepUs): bool
 
 function spawn_bg(string $cmd, string $logFile): ?string
 {
-    $line = 'nohup ' . $cmd . ' >> ' . escapeshellarg($logFile) . ' 2>&1 & echo $!';
+    // `nohup VAR=1 prog` is not a shell assignment, it is an attempt to execute
+    // a file named "VAR=1" -- which is exactly how zen-direct failed to start:
+    //   nohup: can't execute 'PORT=18081': No such file or directory
+    // Env assignments must be handed to `env` explicitly.
+    $line = 'nohup env ' . $cmd . ' >> ' . escapeshellarg($logFile) . ' 2>&1 & echo $!';
     $out = [];
     $rc = 0;
     @exec($line, $out, $rc);
@@ -383,7 +387,28 @@ function start_warp(int $egressPort): array
         $res['reason'] = "sing-box started (pid {$pid}) but never listened on {$egressPort}";
         return $res;
     }
+
+    // Listening is not enough. sing-box opens its inbound before the wireguard
+    // handshake completes, so a failed tunnel still shows a live port -- and the
+    // traffic then leaves on the host's own IP. Verify real traffic through it.
+    $check = egress_works($egressPort, 20.0);
+    if (!$check['ok']) {
+        $res['reason'] = 'tunnel port is open but carries no traffic: ' . $check['error'];
+        $caps = container_caps();
+        if (!$caps['can_tunnel']) {
+            $res['reason'] .= ' (this container has no /dev/net/tun and no CAP_NET_ADMIN, '
+                . 'so no tunnel can take over packet handling here)';
+        }
+        return $res;
+    }
+    $hostIp = direct_ip();
+    if ($hostIp !== '' && $check['ip'] === $hostIp) {
+        $res['reason'] = "tunnel returned the host's own address ({$hostIp}); "
+            . 'it is not tunnelling anything';
+        return $res;
+    }
     $res['ok'] = true;
+    $res['ip'] = $check['ip'];
     return $res;
 }
 
@@ -524,8 +549,93 @@ if ($pathOnly === '/healthz') {
     return;
 }
 
-if ($pathOnly === '/status') {
-    header('content-type: application/json; charset=utf-8');
+/**
+ * Container capabilities that decide whether a tunnel is possible at all.
+ *
+ * `unable to update bind: operation not supported` is this host refusing to let
+ * a userspace network stack take over packet handling. Replacing the tunnel
+ * binary cannot fix that -- nothing that needs to own a network interface can
+ * run here. Checking the capability bits says so directly instead of inferring
+ * it from a failure to listen.
+ */
+function container_caps(): array
+{
+    $out = [];
+    $out['dev_net_tun'] = @file_exists('/dev/net/tun');
+    $st = @file_get_contents('/proc/self/status');
+    if (is_string($st) && preg_match('/^CapEff:\s*([0-9a-f]+)/mi', $st, $m)) {
+        $cap = hexdec($m[1]);
+        $out['cap_eff'] = $m[1];
+        $out['cap_net_admin'] = (bool) ($cap & (1 << 12));
+        $out['cap_net_raw'] = (bool) ($cap & (1 << 13));
+        $out['cap_net_bind_service'] = (bool) ($cap & (1 << 10));
+    }
+    $out['can_tunnel'] = !empty($out['dev_net_tun']) || !empty($out['cap_net_admin']);
+    return $out;
+}
+
+/**
+ * Does the egress actually reach the internet through the tunnel?
+ *
+ * A listening port proves only that sing-box started. It opens its inbound
+ * before the wireguard handshake succeeds, so "port up" reported a tunnel that
+ * was dead and traffic quietly left on the host's own IP instead.
+ */
+function egress_works(int $proxyPort, float $timeout = 12.0): array
+{
+    $res = ['ok' => false, 'ip' => '', 'error' => ''];
+    if (!tcp_alive($proxyPort)) {
+        $res['error'] = 'proxy port not listening';
+        return $res;
+    }
+    if (!function_exists('curl_init')) {
+        // No curl: trust the port rather than block, but say so.
+        $res['ok'] = true;
+        $res['error'] = 'curl unavailable, unverified';
+        return $res;
+    }
+    $ch = curl_init('https://api.ipify.org');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_PROXY => 'http://127.0.0.1:' . $proxyPort,
+        CURLOPT_TIMEOUT => (int) $timeout,
+        CURLOPT_CONNECTTIMEOUT => (int) $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $body = curl_exec($ch);
+    $err = curl_error($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($body === false || $code < 200 || $code >= 300) {
+        $res['error'] = $err !== '' ? $err : ('http ' . $code);
+        return $res;
+    }
+    $res['ok'] = true;
+    $res['ip'] = trim((string) $body);
+    return $res;
+}
+
+/**
+ * The address a request takes when it leaves the host with no tunnel.
+ * Comparing it with the tunnel's IP is the only honest way to tell the two apart.
+ */
+function direct_ip(float $timeout = 10.0): string
+{
+    if (!function_exists('curl_init')) {
+        return '';
+    }
+    $ch = curl_init('https://api.ipify.org');
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => (int) $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $body = curl_exec($ch);
+    curl_close($ch);
+    return is_string($body) ? trim($body) : '';
+}
+
+if ($pathOnly === '/status') {    header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
     $dir = state_dir();
     $health = null;
@@ -548,12 +658,28 @@ if ($pathOnly === '/status') {
             }
         }
     }
+    $caps = container_caps();
+    $egress = warp_disabled() ? ['ok' => false, 'ip' => '', 'error' => 'disabled'] : egress_works(egress_port());
+    $hostIp = direct_ip();
+    // A tunnel is only doing its job if traffic leaves from an address that is
+    // NOT the host's own. Anything else means the requests are leaking out
+    // unfiltered, which is the one outcome a "node" must never report as fine.
+    $leaking = ($egress['ok'] && $hostIp !== '' && $egress['ip'] !== '' && $egress['ip'] === $hostIp);
+
     echo json_encode([
         'php' => PHP_VERSION,
         'can_spawn' => can_spawn(),
         'warp_disabled' => warp_disabled(),
+        'container' => $caps,
         'ports' => ['zen' => $zenPort, 'egress' => egress_port()],
         'alive' => ['gateway' => tcp_alive($zenPort), 'warp' => tcp_alive(egress_port())],
+        'egress' => [
+            'works' => $egress['ok'],
+            'ip' => $egress['ip'],
+            'error' => $egress['error'],
+            'hostIp' => $hostIp,
+            'leaking' => $leaking,
+        ],
         'stateDir' => $dir,
         'files' => [
             'zen-direct' => @is_file($dir . '/zen-direct'),
