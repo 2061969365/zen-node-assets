@@ -214,6 +214,68 @@ function kill_pid_file(string $file): void
     @unlink($file);
 }
 
+/**
+ * Stop the tunnel and prove the port actually closed.
+ *
+ * kill_pid_file() only sends SIGTERM and forgets about it. restart_warp_session()
+ * then called start_warp(), which returns immediately when the port is still
+ * open -- so the "new session" was the old process, the egress never changed,
+ * and the rotation loop spun on the same address. This waits for the port to
+ * disappear and escalates to SIGKILL before giving up.
+ */
+function stop_warp(float $budgetSec = 10.0): bool
+{
+    $dir = state_dir();
+    $pidFile = $dir . '/warp.pid';
+    $port = warp_port();
+    $pid = (int) trim((string) @file_get_contents($pidFile));
+
+    if ($pid > 0) {
+        @exec('kill ' . $pid . ' 2>/dev/null');
+    }
+    $deadline = microtime(true) + $budgetSec / 2;
+    while (microtime(true) < $deadline) {
+        if (!port_open($port)) {
+            @unlink($pidFile);
+            return true;
+        }
+        usleep(200000);
+    }
+
+    if ($pid > 0) {
+        @exec('kill -9 ' . $pid . ' 2>/dev/null');
+    }
+    // Bracketed pattern so pkill cannot match the shell that is running it.
+    @exec('pkill -9 -f ' . escapeshellarg('[u]sque socks') . ' 2>/dev/null');
+
+    $deadline = microtime(true) + $budgetSec / 2;
+    while (microtime(true) < $deadline) {
+        if (!port_open($port)) {
+            @unlink($pidFile);
+            return true;
+        }
+        usleep(200000);
+    }
+    $stillUp = port_open($port);
+    zlog('stop_warp: port ' . $port . ($stillUp ? ' still open after kill -9' : ' closed'));
+    return !$stillUp;
+}
+
+/** Stop the gateway and wait for its port as well. */
+function stop_gateway(float $budgetSec = 8.0): bool
+{
+    $port = zen_port();
+    kill_pid_file(state_dir() . '/zen-direct.pid');
+    $deadline = microtime(true) + $budgetSec;
+    while (microtime(true) < $deadline) {
+        if (!port_open($port)) {
+            return true;
+        }
+        usleep(200000);
+    }
+    return !port_open($port);
+}
+
 /** A JSON reply from the gateway. */
 function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
 {
@@ -1119,9 +1181,11 @@ if ($path === '/log') {
  */
 function restart_warp_session(): array
 {
-    $dir = state_dir();
-    kill_pid_file($dir . '/warp.pid');
-    usleep(600000);
+    if (!stop_warp()) {
+        return ['ok' => false, 'reason' => 'the old usque process would not exit, '
+            . 'so a new session cannot be started'];
+    }
+    usleep(300000);
     // start_warp() sees the existing config and skips registration.
     return start_warp();
 }
@@ -1157,6 +1221,10 @@ function rotate_identity(string $reason, bool $ignoreCooldown = false): array
 function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false): array
 {
     $dir = state_dir();
+    // Registration plus a cold boot can outlast a default script timeout, and a
+    // worker killed halfway leaves the node with no config and no tunnel.
+    @set_time_limit(0);
+    @ignore_user_abort(true);
 
     $state = read_rotate_state();
     // Guard against a tight loop: if registration itself starts failing with
@@ -1171,17 +1239,26 @@ function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false):
     }
 
     zlog('rotating WARP identity: ' . $reason);
-    kill_pid_file($dir . '/zen-direct.pid');
-    kill_pid_file($dir . '/warp.pid');
+    // Stop and confirm both ports are gone. Starting a replacement while the old
+    // process still holds the port silently reuses it, which is how a rotation
+    // can report success while keeping the same egress.
+    stop_gateway();
+    $tunnelStopped = stop_warp();
     @unlink(usque_config_file());
     @unlink($dir . '/boot.done');
-    usleep(800000);
+    usleep(300000);
 
     $state['count'] = (int) ($state['count'] ?? 0) + 1;
     $state['identityCount'] = (int) ($state['identityCount'] ?? 0) + 1;
     $state['lastAt'] = $now;
     $state['lastReason'] = $reason;
     write_rotate_state($state);
+
+    if (!$tunnelStopped) {
+        $state['lastError'] = 'the old tunnel process would not exit';
+        write_rotate_state($state);
+        return ['ok' => false, 'reason' => $state['lastError']];
+    }
 
     $b = boot();
     $ip = warp_tunnel_ip();
@@ -1225,11 +1302,15 @@ function handle_429(): array
     }
 
     try {
+        @set_time_limit(0);
+        @ignore_user_abort(true);
         $state = read_rotate_state();
         $streak = (int) ($state['consecutive429'] ?? 0) + 1;
         $state['consecutive429'] = $streak;
-        $state['lastAt'] = time();
         $state['lastReason'] = '429';
+        // lastAt is owned by the rotation itself. Setting it here made the very
+        // next rotate_identity_unlocked() trip its own cooldown, because the
+        // elapsed time was zero -- the identity stage never ran.
         write_rotate_state($state);
 
         $before = warp_tunnel_ip();
@@ -1239,10 +1320,11 @@ function handle_429(): array
             // The previous 429 already cycled the session and it did not help.
             $state['stage'] = 'identity';
             write_rotate_state($state);
-            $r = rotate_identity_unlocked('429 again after a session cycle');
+            $r = rotate_identity_unlocked('429 again after a session cycle', true);
             $ip = warp_tunnel_ip();
             if ($ip !== '') {
                 $state['lastIp'] = $ip;
+                $state['ipChanged'] = ($before !== '' && $ip !== $before);
             }
             write_rotate_state($state);
             return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
@@ -1255,6 +1337,7 @@ function handle_429(): array
         if ($r['ok'] && $after !== '' && $after !== $before) {
             $state['sessionCount'] = (int) ($state['sessionCount'] ?? 0) + 1;
             $state['lastIp'] = $after;
+            $state['ipChanged'] = true;
             write_rotate_state($state);
             zlog('session cycle produced a new egress: ' . $before . ' -> ' . $after);
             return ['ok' => true, 'stage' => 'session', 'ip' => $after];
@@ -1268,6 +1351,7 @@ function handle_429(): array
         $ip = warp_tunnel_ip();
         if ($ip !== '') {
             $state['lastIp'] = $ip;
+            $state['ipChanged'] = ($before !== '' && $ip !== $before);
         }
         write_rotate_state($state);
         return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
@@ -1361,6 +1445,7 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     $sentHead = false;
     $upstreamStatus = 0;
     $buf = '';
+    $prefix = '';
     while (!feof($fp)) {
         $chunk = fread($fp, 8192);
         if ($chunk === false) {
@@ -1390,6 +1475,9 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
             $sentHead = true;
         }
         if ($buf !== '') {
+            if (strlen($prefix) < 240) {
+                $prefix .= $buf;
+            }
             echo $buf;
             @flush();
             $buf = '';
@@ -1402,6 +1490,8 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     // replace the identity if that did not help. fastcgi_finish_request() ends
     // the client's wait without ending the script.
     if ($upstreamStatus === 429) {
+        // The API explains why it refused; without this the log only said "429".
+        zlog('upstream 429 body: ' . substr(preg_replace('/\s+/', ' ', $prefix), 0, 240));
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
         }
