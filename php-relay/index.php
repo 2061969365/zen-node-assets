@@ -80,7 +80,7 @@ function expected_sha256(string $name): string
 {
     $pinned = [
         'usque' => 'a3ad4dce52cc33825fd8bfab520bb2a03f80891b69920819aa391d6a42c6bf10',
-        'zen-direct' => '073977e648d4a0244241a0b20a475c8274bf55434f6c0762668f37a545ad8c3e',
+        'zen-direct' => '7f7a660b2bd30c4568e9299d47267017839f88bc567f8e78125ee94f881b87b1',
     ];
     return setting(strtoupper(str_replace('-', '_', $name)) . '_SHA256', $pinned[$name] ?? '');
 }
@@ -394,20 +394,194 @@ function direct_ip(float $timeout = 12.0): string
 // Assets
 // ---------------------------------------------------------------------------
 
-function ensure_binary(string $name): string
+/**
+ * Checksums published alongside the binaries.
+ *
+ * The release's sha256sums.txt is the authority, so shipping a new build needs
+ * no code change here: the node compares what it has against what the release
+ * says and replaces the file when they differ. The pinned value in
+ * expected_sha256() is only an offline fallback for a first install.
+ *
+ * Cached for five minutes so a page load does not cost an extra request.
+ */
+function release_sums(bool $refresh = false): array
+{
+    $cache = state_dir() . '/sha256sums.txt';
+    $ttl = 300;
+    $stale = !@is_file($cache) || (time() - (int) @filemtime($cache)) >= $ttl;
+    if ($refresh || $stale) {
+        $ctx = stream_context_create([
+            'http' => ['timeout' => 20, 'follow_location' => 1],
+            'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
+        ]);
+        $text = @file_get_contents(asset_base() . '/sha256sums.txt', false, $ctx);
+        if (is_string($text) && $text !== '' && strpos($text, 'zen-direct') !== false) {
+            @file_put_contents($cache, $text);
+        }
+    }
+
+    $text = @is_file($cache) ? (string) @file_get_contents($cache) : '';
+    $out = [];
+    foreach (preg_split('/\R/', $text) as $line) {
+        if (preg_match('/^([0-9a-f]{64})[ \t]+\*?([A-Za-z0-9._-]+)$/i', trim($line), $m)) {
+            $out[$m[2]] = strtolower($m[1]);
+        }
+    }
+    return $out;
+}
+
+/**
+ * Bring one binary in line with the release, without touching a running process.
+ *
+ * Replacing the file is safe on Linux: the running process keeps its inode, and
+ * fetch_asset() writes a .part then renames, so a reader never sees a half
+ * written executable. The previous build is kept as <name>.bak so a bad release
+ * can be rolled back after it fails to start.
+ */
+function binary_sync(string $name, bool $refreshSums = false): array
 {
     $dir = state_dir();
     $path = $dir . '/' . $name;
-    if (@is_file($path) && @filesize($path) > 1024) {
+    $res = ['name' => $name, 'changed' => false, 'reason' => '', 'local' => '', 'remote' => ''];
+
+    $local = @is_file($path) ? strtolower((string) @hash_file('sha256', $path)) : '';
+    $res['local'] = $local;
+
+    $sums = release_sums($refreshSums);
+    $want = $sums[$name] ?? '';
+    $res['remote'] = $want;
+
+    if ($local !== '' && ($want === '' || $local === $want)) {
+        // Up to date, or the release list is unreachable and this copy works:
+        // keep it rather than breaking a running node over a failed lookup.
         @chmod($path, 0755);
-        return $path;
+        return $res;
+    }
+    if ($local === '' && $want === '') {
+        $want = expected_sha256($name);
+        $res['remote'] = $want;
+    }
+
+    if ($local !== '') {
+        @copy($path, $path . '.bak');
     }
     $url = setting(strtoupper(str_replace('-', '_', $name)) . '_URL', asset_base() . '/' . $name);
-    zlog("downloading {$name} from {$url}");
-    if (!fetch_asset($url, $path, expected_sha256($name))) {
-        throw new RuntimeException("could not fetch a valid {$name} from {$url}");
+    if (!fetch_asset($url, $path, $want)) {
+        $res['reason'] = "could not fetch a valid {$name}";
+        return $res;
     }
-    zlog("{$name} ready (" . @filesize($path) . ' bytes)');
+    $res['changed'] = true;
+    zlog("binary updated: {$name} {$local} -> {$want}");
+    return $res;
+}
+
+/** Put the previous build back after a failed start. */
+function restore_backup(string $name): bool
+{
+    $dir = state_dir();
+    $bin = $dir . '/' . $name;
+    $bak = $bin . '.bak';
+    if (!@is_file($bak)) {
+        return false;
+    }
+    @unlink($bin);
+    if (!@rename($bak, $bin)) {
+        return false;
+    }
+    @chmod($bin, 0755);
+    zlog("restored {$name} from .bak after a failed start");
+    return true;
+}
+
+function read_update_state(): array
+{
+    $f = state_dir() . '/update.json';
+    if (!@is_file($f)) {
+        return [];
+    }
+    $d = json_decode((string) @file_get_contents($f), true);
+    return is_array($d) ? $d : [];
+}
+
+function write_update_state(array $state): void
+{
+    @file_put_contents(
+        state_dir() . '/update.json',
+        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+    );
+}
+
+/**
+ * Check the release for newer binaries, at most once per UPDATE_CHECK_SEC.
+ *
+ * Only the components that actually changed are stopped, so a zen-direct update
+ * does not disturb the tunnel, and the next boot() starts the new file.
+ */
+function maybe_update_binaries(bool $force = false): array
+{
+    $dir = state_dir();
+    $state = read_update_state();
+    $interval = max(60, (int) setting('UPDATE_CHECK_SEC', '3600'));
+    if (!$force
+        && !empty($state['lastCheck'])
+        && (time() - (int) $state['lastCheck']) < $interval) {
+        return ['checked' => false, 'changed' => []];
+    }
+
+    $changed = [];
+    foreach (['usque', 'zen-direct'] as $name) {
+        $r = binary_sync($name, $force);
+        if ($r['changed']) {
+            $changed[] = $name;
+        }
+        if ($r['reason'] !== '') {
+            $state['lastError'] = $r['reason'];
+        }
+    }
+
+    $state['lastCheck'] = time();
+    $state['lastChanged'] = $changed;
+    $state['expected'] = array_intersect_key(release_sums(), array_flip(['usque', 'zen-direct']));
+    write_update_state($state);
+
+    if (in_array('zen-direct', $changed, true)) {
+        stop_gateway();
+        @unlink($dir . '/boot.done');
+    }
+    if (in_array('usque', $changed, true)) {
+        stop_warp();
+        @unlink($dir . '/boot.done');
+    }
+    return ['checked' => true, 'changed' => $changed];
+}
+
+/** What is on disk right now, for /status. */
+function binaries_state(): array
+{
+    $out = [];
+    foreach (['zen-direct', 'usque'] as $name) {
+        $p = state_dir() . '/' . $name;
+        $out[$name] = [
+            'exists' => @is_file($p),
+            'size' => @is_file($p) ? (int) @filesize($p) : 0,
+            'sha256' => @is_file($p) ? (string) @hash_file('sha256', $p) : '',
+            'mtime' => @is_file($p) ? (int) @filemtime($p) : 0,
+            'backup' => @is_file($p . '.bak'),
+        ];
+    }
+    return $out;
+}
+
+function ensure_binary(string $name): string
+{
+    $path = state_dir() . '/' . $name;
+    $r = binary_sync($name);
+    if (!@is_file($path) || @filesize($path) < 1024) {
+        throw new RuntimeException(
+            $r['reason'] !== '' ? $r['reason'] : "could not fetch a valid {$name}"
+        );
+    }
+    @chmod($path, 0755);
     return $path;
 }
 
@@ -681,7 +855,7 @@ function verify_tunnel(int $zenPort, float $budgetSec = 25.0): array
 // Boot
 // ---------------------------------------------------------------------------
 
-function boot(): array
+function boot(bool $forceUpdate = false): array
 {
     $dir = state_dir();
     $lock = @fopen($dir . '/boot.lock', 'c');
@@ -694,23 +868,44 @@ function boot(): array
     }
 
     try {
+        // Pick up a newer binary before starting anything. Only the components
+        // that changed were stopped, so the other one stays up across an update.
+        $upd = maybe_update_binaries($forceUpdate);
+        $changed = $upd['changed'] ?? [];
+
         $warp = start_warp();
+        if (!$warp['ok'] && in_array('usque', $changed, true) && restore_backup('usque')) {
+            $warp = start_warp();
+        }
         if (!$warp['ok']) {
-            return ['ok' => false, 'stage' => 'warp', 'reason' => $warp['reason']];
+            return ['ok' => false, 'stage' => 'warp', 'reason' => $warp['reason'], 'updated' => $changed];
         }
 
         $gw = start_gateway();
+        if (!$gw['ok'] && in_array('zen-direct', $changed, true) && restore_backup('zen-direct')) {
+            $gw = start_gateway();
+        }
         if (!$gw['ok']) {
-            return ['ok' => false, 'stage' => 'gateway', 'reason' => $gw['reason']];
+            return ['ok' => false, 'stage' => 'gateway', 'reason' => $gw['reason'], 'updated' => $changed];
         }
 
         $verify = verify_tunnel(zen_port());
         if (!$verify['ok']) {
             // A node that leaks the host address must not look healthy, so tear
-            // the gateway down and report the failure.
-            kill_pid_file($dir . '/zen-direct.pid');
-            zlog('verify failed: ' . $verify['reason']);
-            return ['ok' => false, 'stage' => 'verify', 'reason' => $verify['reason']];
+            // the gateway down and report the failure. If this boot installed a
+            // new binary, put the previous one back -- a release that cannot
+            // carry traffic must not strand the node until the container resets.
+            if (in_array('zen-direct', $changed, true) && restore_backup('zen-direct')) {
+                zlog('verify failed after update; retrying with the previous zen-direct');
+                if (start_gateway()['ok']) {
+                    $verify = verify_tunnel(zen_port());
+                }
+            }
+            if (!$verify['ok']) {
+                kill_pid_file($dir . '/zen-direct.pid');
+                zlog('verify failed: ' . $verify['reason']);
+                return ['ok' => false, 'stage' => 'verify', 'reason' => $verify['reason'], 'updated' => $changed];
+            }
         }
 
         @file_put_contents($dir . '/boot.done', date('c') . "\n");
@@ -720,6 +915,7 @@ function boot(): array
             'stage' => 'ready',
             'egress' => $verify['ip'],
             'hostIp' => $verify['hostIp'],
+            'updated' => $changed,
         ];
     } catch (Throwable $e) {
         zlog('boot threw: ' . $e->getMessage());
@@ -1032,6 +1228,8 @@ if ($path === '/status') {
             'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
         ],
         'rotations' => read_rotate_state(),
+        'binaries' => binaries_state(),
+        'update' => read_update_state(),
         'mgmt' => [
             'manifest' => '/_zen/node/v1/manifest',
             'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
@@ -1146,6 +1344,30 @@ if ($path === '/rotate') {
         'changed' => ($before !== '' && $after !== '' && $before !== $after),
         'elapsedSec' => $elapsed,
         'rotations' => read_rotate_state(),
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    return;
+}
+
+if ($path === '/reload') {
+    header('content-type: application/json; charset=utf-8');
+    header('cache-control: no-store');
+    if ($method !== 'POST') {
+        http_response_code(405);
+        header('allow: POST');
+        echo json_encode(['error' => 'use POST to check for a newer binary']);
+        return;
+    }
+    @set_time_limit(0);
+    @ignore_user_abort(true);
+    $t0 = microtime(true);
+    $b = boot(true);
+    echo json_encode([
+        'ok' => $b['ok'],
+        'changed' => $b['updated'] ?? [],
+        'boot' => $b,
+        'binaries' => binaries_state(),
+        'update' => read_update_state(),
+        'elapsedSec' => round(microtime(true) - $t0, 1),
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
     return;
 }

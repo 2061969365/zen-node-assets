@@ -176,6 +176,11 @@ if 'start_warp' in src:
         'host ip compared': 'direct_ip' in src,
         'leaking is reported': "'leaking'" in src,
         'checksum pinned': 'expected_sha256' in src,
+        'release checksums are the authority': 'release_sums' in src,
+        'binary swap keeps a backup': "'.bak'" in src and 'restore_backup' in src,
+        'update check is throttled': 'UPDATE_CHECK_SEC' in src,
+        'binaries are reported': 'binaries_state' in src,
+        'reload forces the check': "$path === '/reload'" in src and 'boot(true)' in src,
         'no direct fallback': 'ALLOW_DIRECT_FALLBACK' not in src,
     })
     if "'usque'" in src or '"usque"' in src or 'usque' in src.split('function start_warp')[1][:2000]:
