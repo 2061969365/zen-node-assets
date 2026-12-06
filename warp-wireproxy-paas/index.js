@@ -456,6 +456,15 @@ async function downloadToFile(url, dest, want, executable) {
 
 async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
   const dest = path.join(dir, name);
+  // A binary restored from .bak must not be re-fetched: the release still says
+  // the new build, and comparing again would pull the bad file straight back
+  // and undo the rollback.
+  if (rollbackKeep.has(name) && fs.existsSync(dest)) {
+    if (executable) {
+      try { fs.chmodSync(dest, 0o755); } catch {}
+    }
+    return dest;
+  }
   const sums = await loadChecksums();
   const want = sums[name];
   if (fs.existsSync(dest)) {
@@ -489,6 +498,9 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
   return dest;
 }
 
+// Names restored from .bak in this process; ensureAsset() honours them.
+const rollbackKeep = new Set();
+
 function restoreAssetBackup(name, dir = ASSET_DIR) {
   const dest = path.join(dir, name);
   const bak = `${dest}.bak`;
@@ -497,6 +509,7 @@ function restoreAssetBackup(name, dir = ASSET_DIR) {
     fs.rmSync(dest, { force: true });
     fs.renameSync(bak, dest);
     fs.chmodSync(dest, 0o755);
+    rollbackKeep.add(name);
     log(`restored ${name} from .bak after a failed start`);
     return true;
   } catch (e) {
@@ -1189,6 +1202,8 @@ async function reloadBinaries() {
     log('binary reload requested');
     checksums = null;
     binaryRollbackInFlight = false;
+    // A manual reload is the way to retry a release that was rolled back.
+    rollbackKeep.clear();
     await restartAll();
     log(`binary reload finished: phase=${state.phase}`);
   } finally {

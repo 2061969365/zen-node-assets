@@ -444,6 +444,13 @@ function binary_sync(string $name, bool $refreshSums = false): array
     $path = $dir . '/' . $name;
     $res = ['name' => $name, 'changed' => false, 'reason' => '', 'local' => '', 'remote' => ''];
 
+    if (rollback_pinned($name) && @is_file($path)) {
+        @chmod($path, 0755);
+        $res['local'] = strtolower((string) @hash_file('sha256', $path));
+        $res['remote'] = 'pinned-after-rollback';
+        return $res;
+    }
+
     $local = @is_file($path) ? strtolower((string) @hash_file('sha256', $path)) : '';
     $res['local'] = $local;
 
@@ -475,6 +482,24 @@ function binary_sync(string $name, bool $refreshSums = false): array
     return $res;
 }
 
+/**
+ * Binaries that were rolled back in this request.
+ *
+ * Restoring .bak is not enough: start_gateway() calls ensure_binary(), which
+ * hashes the restored file, compares it with the release again and would fetch
+ * the same bad build straight back. Anything pinned here is used as-is for the
+ * rest of the request; a new request (or POST /reload) starts clean.
+ */
+function rollback_pin(string $name): void
+{
+    $GLOBALS['zen_rollback_pin'][$name] = true;
+}
+
+function rollback_pinned(string $name): bool
+{
+    return !empty($GLOBALS['zen_rollback_pin'][$name]);
+}
+
 /** Put the previous build back after a failed start. */
 function restore_backup(string $name): bool
 {
@@ -489,6 +514,7 @@ function restore_backup(string $name): bool
         return false;
     }
     @chmod($bin, 0755);
+    rollback_pin($name);
     zlog("restored {$name} from .bak after a failed start");
     return true;
 }

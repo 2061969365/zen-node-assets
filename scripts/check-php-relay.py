@@ -178,6 +178,7 @@ if 'start_warp' in src:
         'checksum pinned': 'expected_sha256' in src,
         'release checksums are the authority': 'release_sums' in src,
         'binary swap keeps a backup': "'.bak'" in src and 'restore_backup' in src,
+        'a rollback is not undone by the next sync': 'rollback_pinned' in src,
         'update check is throttled': 'UPDATE_CHECK_SEC' in src,
         'binaries are reported': 'binaries_state' in src,
         'reload forces the check': "$path === '/reload'" in src and 'boot(true)' in src,
