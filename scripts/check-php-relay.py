@@ -179,6 +179,8 @@ if 'start_warp' in src:
         'release checksums are the authority': 'release_sums' in src,
         'binary swap keeps a backup': "'.bak'" in src and 'restore_backup' in src,
         'a rollback is not undone by the next sync': 'rollback_pinned' in src,
+        'a swap requires the old process to stop': 'did not stop' in src,
+        'gateway stop escalates to kill -9': src.count('still open after kill -9') >= 2,
         'update check is throttled': 'UPDATE_CHECK_SEC' in src,
         'binaries are reported': 'binaries_state' in src,
         'reload forces the check': "$path === '/reload'" in src and 'boot(true)' in src,

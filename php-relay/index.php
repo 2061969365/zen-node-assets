@@ -264,16 +264,37 @@ function stop_warp(float $budgetSec = 10.0): bool
 /** Stop the gateway and wait for its port as well. */
 function stop_gateway(float $budgetSec = 8.0): bool
 {
+    $dir = state_dir();
+    $pidFile = $dir . '/zen-direct.pid';
     $port = zen_port();
-    kill_pid_file(state_dir() . '/zen-direct.pid');
-    $deadline = microtime(true) + $budgetSec;
+    $pid = (int) trim((string) @file_get_contents($pidFile));
+
+    if ($pid > 0) {
+        @exec('kill ' . $pid . ' 2>/dev/null');
+    }
+    $deadline = microtime(true) + $budgetSec / 2;
     while (microtime(true) < $deadline) {
         if (!port_open($port)) {
+            @unlink($pidFile);
             return true;
         }
         usleep(200000);
     }
-    return !port_open($port);
+
+    if ($pid > 0) {
+        @exec('kill -9 ' . $pid . ' 2>/dev/null');
+    }
+    $deadline = microtime(true) + $budgetSec / 2;
+    while (microtime(true) < $deadline) {
+        if (!port_open($port)) {
+            @unlink($pidFile);
+            return true;
+        }
+        usleep(200000);
+    }
+    $stillUp = port_open($port);
+    zlog('stop_gateway: port ' . $port . ($stillUp ? ' still open after kill -9' : ' closed'));
+    return !$stillUp;
 }
 
 /** A JSON reply from the gateway. */
@@ -571,12 +592,27 @@ function maybe_update_binaries(bool $force = false): array
     write_update_state($state);
 
     if (in_array('zen-direct', $changed, true)) {
-        stop_gateway();
-        @unlink($dir . '/boot.done');
+        // A new file on disk is not an update if the old process keeps serving.
+        if (stop_gateway()) {
+            @unlink($dir . '/boot.done');
+        } else {
+            $state['lastError'] = 'zen-direct did not stop; the new file is on disk '
+                . 'but the old process is still serving';
+            write_update_state($state);
+            $changed = array_values(array_diff($changed, ['zen-direct']));
+            zlog('update: ' . $state['lastError']);
+        }
     }
     if (in_array('usque', $changed, true)) {
-        stop_warp();
-        @unlink($dir . '/boot.done');
+        if (stop_warp()) {
+            @unlink($dir . '/boot.done');
+        } else {
+            $state['lastError'] = 'usque did not stop; the new file is on disk '
+                . 'but the old process is still serving';
+            write_update_state($state);
+            $changed = array_values(array_diff($changed, ['usque']));
+            zlog('update: ' . $state['lastError']);
+        }
     }
     return ['checked' => true, 'changed' => $changed];
 }
@@ -900,7 +936,10 @@ function boot(bool $forceUpdate = false): array
         $changed = $upd['changed'] ?? [];
 
         $warp = start_warp();
-        if (!$warp['ok'] && in_array('usque', $changed, true) && restore_backup('usque')) {
+        // The presence of .bak, not "changed in this request", is the signal: a
+        // build can also have been left on disk by a failed stop. If the current
+        // file cannot start, the previous one is worth one attempt.
+        if (!$warp['ok'] && restore_backup('usque')) {
             $warp = start_warp();
         }
         if (!$warp['ok']) {
@@ -908,7 +947,7 @@ function boot(bool $forceUpdate = false): array
         }
 
         $gw = start_gateway();
-        if (!$gw['ok'] && in_array('zen-direct', $changed, true) && restore_backup('zen-direct')) {
+        if (!$gw['ok'] && restore_backup('zen-direct')) {
             $gw = start_gateway();
         }
         if (!$gw['ok']) {
@@ -921,7 +960,7 @@ function boot(bool $forceUpdate = false): array
             // the gateway down and report the failure. If this boot installed a
             // new binary, put the previous one back -- a release that cannot
             // carry traffic must not strand the node until the container resets.
-            if (in_array('zen-direct', $changed, true) && restore_backup('zen-direct')) {
+            if (restore_backup('zen-direct')) {
                 zlog('verify failed after update; retrying with the previous zen-direct');
                 if (start_gateway()['ok']) {
                     $verify = verify_tunnel(zen_port());
