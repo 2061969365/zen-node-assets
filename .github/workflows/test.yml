@@ -84,7 +84,7 @@ jobs:
             ['selector budget restored', /VPNGATE_MAX_CANDIDATES \|\| 35/.test(src)
                                        && /VPNGATE_CONCURRENCY \|\| 20/.test(src)],
             ['no panel-host shrink',     !/PANEL_HOST \? 4/.test(src)],
-            ['429 resets session first', /reason === .429. && vpngate429Streak < VPNGATE_429_SESSION_RETRY/.test(src)],
+            ['429 resets session first', /sessionResets < BOOT_SESSION_RESETS/.test(src)],
             ['rotate verifies egress',   /port open but egress dead/.test(src)],
             ['select retries',           /runVpngateSelectWithRetry\(2\)/.test(src)],
             // a fixed selector must be able to reach an existing host

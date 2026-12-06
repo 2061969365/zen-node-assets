@@ -26,6 +26,7 @@
  *   POST /_zen/node/v1/stop
  *   POST /_zen/node/v1/restart
  *   POST /_zen/node/v1/rotate
+ *   POST /_zen/node/v1/reload      re-check the release and swap changed binaries
  *   POST /_zen/node/v1/apply
  *   POST /_zen/node/v1/update      self-update from base64 or https URL
  *   POST /_zen/node/v1/rollback    restore index.js.bak
@@ -376,8 +377,13 @@ async function fetchText(url, timeoutMs = 30000) {
 }
 
 let checksums = null;
-async function loadChecksums() {
-  if (checksums) return checksums;
+let checksumsAt = 0;
+// The list must expire. A node that runs for days would otherwise keep
+// comparing against the release it saw at startup and never notice a new build,
+// which is why an update needed a full process restart.
+const CHECKSUM_TTL_MS = 5 * 60 * 1000;
+async function loadChecksums(force = false) {
+  if (!force && checksums && (Date.now() - checksumsAt) < CHECKSUM_TTL_MS) return checksums;
   try {
     const text = await fetchText(`${ASSETS_BASE_URL}/sha256sums.txt`, 30000);
     const map = {};
@@ -386,10 +392,13 @@ async function loadChecksums() {
       if (m) map[m[2]] = m[1].toLowerCase();
     }
     checksums = map;
+    checksumsAt = Date.now();
     log(`checksums loaded (${Object.keys(map).length})`);
   } catch (e) {
     log('checksums unavailable:', e.message);
     checksums = {};
+    // Retry later rather than caching the failure forever.
+    checksumsAt = Date.now();
   }
   return checksums;
 }
@@ -402,6 +411,18 @@ function sha256File(file) {
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', reject);
   });
+}
+
+// Hashing a 92 MB sing-box on every /status would be wasteful; the file only
+// changes when mtime or size changes.
+const shaCache = new Map();
+async function sha256FileCached(file) {
+  const st = fs.statSync(file);
+  const hit = shaCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.sha;
+  const sha = await sha256File(file);
+  shaCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, sha });
+  return sha;
 }
 
 async function downloadToFile(url, dest, want, executable) {
@@ -451,6 +472,14 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
       }
       return dest;
     }
+    // Keep the build that is currently working. If the replacement fails to
+    // start, startAll() can put this back instead of leaving the node broken
+    // until the container is rebuilt.
+    try {
+      fs.copyFileSync(dest, `${dest}.bak`);
+    } catch (e) {
+      log(`backup ${name} failed:`, e.message);
+    }
     log(`asset ${name} checksum mismatch, redownloading`);
   }
   fs.mkdirSync(dir, { recursive: true });
@@ -458,6 +487,46 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
   const { bytes, sha } = await downloadToFile(url, dest, want, executable);
   log(`asset ${name} ready (${bytes} bytes sha=${sha.slice(0, 12)})`);
   return dest;
+}
+
+function restoreAssetBackup(name, dir = ASSET_DIR) {
+  const dest = path.join(dir, name);
+  const bak = `${dest}.bak`;
+  try {
+    if (!fs.existsSync(bak)) return false;
+    fs.rmSync(dest, { force: true });
+    fs.renameSync(bak, dest);
+    fs.chmodSync(dest, 0o755);
+    log(`restored ${name} from .bak after a failed start`);
+    return true;
+  } catch (e) {
+    log(`restore ${name} failed:`, e.message);
+    return false;
+  }
+}
+
+async function binariesState() {
+  const out = {};
+  for (const name of ['zen-direct', 'sing-box']) {
+    const p = path.join(ASSET_DIR, name);
+    try {
+      if (!fs.existsSync(p)) {
+        out[name] = { exists: false };
+        continue;
+      }
+      const st = fs.statSync(p);
+      out[name] = {
+        exists: true,
+        size: st.size,
+        mtime: st.mtime.toISOString(),
+        sha256: await sha256FileCached(p),
+        backup: fs.existsSync(`${p}.bak`),
+      };
+    } catch (e) {
+      out[name] = { exists: false, error: e.message };
+    }
+  }
+  return out;
 }
 
 function findZenDirect() {
@@ -774,6 +843,7 @@ const state = {
 };
 
 let bootstrapInFlight = false;
+let binaryRollbackInFlight = false;
 
 async function startWireproxy() {
   const cfg = path.join(LOG_DIR, 'wireproxy.conf');
@@ -947,18 +1017,40 @@ function startGateway(useProxy) {
   state.startedAtGateway = Date.now();
 }
 
-async function prepareAssets() {
+async function prepareAssets(refresh = false) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
-  ZEN_DIRECT_PATH = await ensureZenDirect();
+  // Dropping the list is how a forced check works; loadChecksums() refetches it.
+  if (refresh) checksums = null;
+
+  const changed = [];
+  const snapshot = async (file) => {
+    try {
+      return fs.existsSync(file) ? await sha256FileCached(file) : '';
+    } catch {
+      return '';
+    }
+  };
+  const track = async (name, run) => {
+    const dest = path.join(ASSET_DIR, name);
+    const before = await snapshot(dest);
+    const out = await run();
+    const after = await snapshot(out || dest);
+    if (before && after && before !== after) changed.push(name);
+    return out;
+  };
+
+  ZEN_DIRECT_PATH = await track('zen-direct', () => ensureZenDirect());
   if (EGRESS_MODE === 'auto') {
     await ensureTemplateAssets();
   }
+  return { changed };
 }
 
 async function startAll() {
   if (bootstrapInFlight) return;
   bootstrapInFlight = true;
+  let assetChanges = [];
   state.lastBootstrapAt = Date.now();
   state.phase = 'starting';
   state.lastError = '';
@@ -967,7 +1059,12 @@ async function startAll() {
       await state.gateway.stop();
       state.gateway = null;
     }
-    await prepareAssets();
+    const prepared = await prepareAssets();
+    assetChanges = prepared.changed;
+    if (assetChanges.length) {
+      state.lastBinaryUpdate = { at: new Date().toISOString(), changed: assetChanges };
+      log(`binaries updated: ${assetChanges.join(',')}`);
+    }
     let useProxy = false;
     if (EGRESS_MODE === 'auto') {
       try {
@@ -1045,6 +1142,21 @@ async function startAll() {
     state.phase = 'error';
     state.lastError = e.message;
     log('start failed:', e.message);
+    // A release that cannot start must not strand the node: put the previous
+    // build back and try once more.
+    if (!binaryRollbackInFlight && assetChanges.length) {
+      const restored = assetChanges.filter((n) => restoreAssetBackup(n));
+      if (restored.length) {
+        binaryRollbackInFlight = true;
+        log(`rolled back to the previous binaries (${restored.join(',')}); retrying`);
+        bootstrapInFlight = false;
+        try {
+          return await startAll();
+        } finally {
+          binaryRollbackInFlight = false;
+        }
+      }
+    }
     throw e;
   } finally {
     bootstrapInFlight = false;
@@ -1065,6 +1177,23 @@ async function stopAll() {
 async function restartAll() {
   await stopAll();
   await startAll();
+}
+
+// Manual binary refresh. Drops the cached release list, restarts everything so
+// prepareAssets() re-checks each file, and reports what changed in /status.
+let reloadInFlight = false;
+async function reloadBinaries() {
+  if (reloadInFlight) return;
+  reloadInFlight = true;
+  try {
+    log('binary reload requested');
+    checksums = null;
+    binaryRollbackInFlight = false;
+    await restartAll();
+    log(`binary reload finished: phase=${state.phase}`);
+  } finally {
+    reloadInFlight = false;
+  }
 }
 
 async function restartGatewayOnly() {
@@ -1336,6 +1465,8 @@ async function status() {
       configEnvExists: fs.existsSync(path.join(LOG_DIR, 'config.env')),
     },
     egress: state.egress,
+    update: state.lastBinaryUpdate || null,
+    binaries: await binariesState(),
   };
 }
 
@@ -1351,6 +1482,14 @@ async function handleControl(req, res, u) {
     }
     if (req.method === 'GET' && p === '/manifest') return json(res, 200, manifest());
     if (req.method === 'GET' && p === '/status') return json(res, 200, await status());
+    if (req.method === 'POST' && p === '/reload') {
+      if (bootstrapInFlight) return json(res, 409, { error: 'busy' });
+      reloadBinaries().catch((e) => log('reload error:', e.message));
+      return json(res, 202, {
+        ok: true,
+        note: 'checking the release for newer binaries; see /status update and binaries',
+      });
+    }
     if (req.method === 'GET' && p === '/logs') {
       const tail = Math.min(1000, Math.max(1, Number(u.searchParams.get('tail') || 200)));
       return json(res, 200, { lines: ring.slice(-tail) });
