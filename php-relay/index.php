@@ -1131,6 +1131,9 @@ if ($path === '/health') {
     }
 
     echo json_encode($health, JSON_UNESCAPED_SLASHES);
+    // The panel probes this endpoint, which makes it the natural timer for the
+    // quota check: the reply is sent first, the probe runs afterwards.
+    quota_heartbeat();
     return;
 }
 
@@ -1262,6 +1265,7 @@ if ($path === '/healthz') {
         'gateway' => $gwUp ? 'up' : 'down',
         'warp' => $warpUp ? 'up' : 'down',
     ], JSON_UNESCAPED_SLASHES);
+    quota_heartbeat();
     return;
 }
 
@@ -1293,6 +1297,7 @@ if ($path === '/status') {
             'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
         ],
         'rotations' => read_rotate_state(),
+        'quota' => read_quota_state(),
         'binaries' => binaries_state(),
         'update' => read_update_state(),
         'mgmt' => [
@@ -1313,6 +1318,9 @@ if ($path === '/status') {
         'booted' => @is_file($dir . '/boot.done'),
         'health' => $health,
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    // Health checks are the only periodic traffic a per-request runtime gets, so
+    // they are also where a stale quota probe is refreshed.
+    quota_heartbeat();
     return;
 }
 
@@ -1681,7 +1689,204 @@ function handle_429(): array
     }
 }
 
-/** A request that did not end in 429 means the current egress still has quota. */
+/** POST JSON to the local gateway and return the status code and body. */
+function gateway_post_json(int $port, string $path, string $body, float $timeout = 60.0): array
+{
+    $fp = @fsockopen('127.0.0.1', $port, $e, $s, $timeout);
+    if ($fp === false) {
+        return ['status' => 0, 'body' => '', 'error' => 'connect failed'];
+    }
+    stream_set_timeout($fp, (int) $timeout);
+    $head = "POST {$path} HTTP/1.0\r\nHost: 127.0.0.1\r\n"
+        . "content-type: application/json\r\n"
+        . 'content-length: ' . strlen($body) . "\r\n"
+        . "connection: close\r\n\r\n";
+    @fwrite($fp, $head . $body);
+    $raw = '';
+    while (!feof($fp)) {
+        $c = fread($fp, 8192);
+        if ($c === false) {
+            break;
+        }
+        $raw .= $c;
+    }
+    fclose($fp);
+    $split = strpos($raw, "\r\n\r\n");
+    if ($split === false) {
+        return ['status' => 0, 'body' => '', 'error' => 'no response headers'];
+    }
+    $status = preg_match('#^HTTP/\d(?:\.\d)?\s+(\d{3})#i', substr($raw, 0, $split), $m)
+        ? (int) $m[1] : 0;
+    return ['status' => $status, 'body' => substr($raw, $split + 4), 'error' => ''];
+}
+
+function read_quota_state(): array
+{
+    $f = state_dir() . '/quota.json';
+    if (!@is_file($f)) {
+        return ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0];
+    }
+    $d = json_decode((string) @file_get_contents($f), true);
+    return is_array($d) ? $d : ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0];
+}
+
+function write_quota_state(array $state): void
+{
+    @file_put_contents(
+        state_dir() . '/quota.json',
+        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+    );
+}
+
+/**
+ * Ask the upstream whether this egress still has free quota.
+ *
+ * The tunnel check only proves traffic leaves through WARP; it says nothing
+ * about the free tier, which answers 429 before any turn. One tiny completion is
+ * the only honest probe. max_tokens is small and the body is short.
+ */
+function probe_quota(float $timeout = 60.0): array
+{
+    if (!port_open(zen_port())) {
+        return ['status' => 0, 'error' => 'gateway not listening', 'body' => ''];
+    }
+    $body = json_encode([
+        'model' => setting('PROBE_MODEL', 'deepseek-v4.1-flash-free'),
+        'messages' => [['role' => 'user', 'content' => '只回复 ok']],
+        'max_tokens' => 4,
+        'stream' => false,
+    ], JSON_UNESCAPED_UNICODE);
+    $r = gateway_post_json(zen_port(), '/v1/chat/completions', (string) $body, $timeout);
+    return [
+        'status' => $r['status'],
+        'error' => $r['error'],
+        'body' => substr((string) $r['body'], 0, 300),
+    ];
+}
+
+/**
+ * Probe, and rotate on 429.
+ *
+ * handle_429() restarts the MASQUE session first and replaces the identity only
+ * when that did not help, which is the same order the Node templates use. It
+ * cannot run inside boot(): boot() holds boot.lock and handle_429() re-enters it
+ * through rotate_identity(), so the heartbeat calls this outside any boot.
+ */
+function quota_check(bool $rotateOn429 = true, int $tries = 2): array
+{
+    $dir = state_dir();
+    $lock = @fopen($dir . '/quota.lock', 'c');
+    if ($lock === false) {
+        return ['state' => 'unknown', 'reason' => 'no lock file'];
+    }
+    if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        return ['state' => 'busy'];
+    }
+    @set_time_limit(0);
+    @ignore_user_abort(true);
+    try {
+        $s = read_quota_state();
+        $s['lastAt'] = time();
+        for ($i = 0; $i < max(1, $tries); $i++) {
+            $r = probe_quota();
+            $s['lastStatus'] = $r['status'];
+            $s['lastError'] = $r['error'];
+            $s['lastBody'] = $r['body'];
+            if ($r['status'] === 200) {
+                $s['state'] = 'ok';
+                $s['consecutiveLimited'] = 0;
+                $s['lastOkAt'] = time();
+                write_quota_state($s);
+                return $s;
+            }
+            if ($r['status'] !== 429) {
+                $s['state'] = $r['status'] === 0 ? 'unreachable' : 'error';
+                write_quota_state($s);
+                return $s;
+            }
+
+            $s['state'] = 'limited';
+            $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
+            write_quota_state($s);
+            if (!$rotateOn429 || $i + 1 >= $tries) {
+                break;
+            }
+            $rot = handle_429();
+            $s['lastRotate'] = [
+                'stage' => $rot['stage'] ?? '',
+                'ip' => $rot['ip'] ?? '',
+                'ok' => !empty($rot['ok']),
+                'at' => time(),
+            ];
+            zlog('quota probe got 429; rotated ' . ($rot['stage'] ?? '?')
+                . ' -> ' . ($rot['ip'] ?? '?'));
+            write_quota_state($s);
+        }
+        write_quota_state($s);
+        return $s;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+/** Record what a served request saw, so /status reflects reality between probes. */
+function note_quota(int $status): void
+{
+    $s = read_quota_state();
+    $s['lastAt'] = time();
+    $s['lastStatus'] = $status;
+    if ($status === 429) {
+        $s['state'] = 'limited';
+        $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
+    } elseif ($status > 0 && $status < 400) {
+        $s['state'] = 'ok';
+        $s['consecutiveLimited'] = 0;
+        $s['lastOkAt'] = time();
+    }
+    write_quota_state($s);
+}
+
+/**
+ * Periodic probe, emulated for a per-request runtime.
+ *
+ * There is no long-lived process to hold a timer, so every health/status hit
+ * checks whether the last probe is old enough. If it is, the response is finished
+ * first and the probe (and any rotation) runs after it; the caller never waits.
+ */
+function quota_heartbeat(): void
+{
+    $interval = (int) setting('QUOTA_PROBE_SEC', '300');
+    if ($interval <= 0) {
+        return;
+    }
+    $s = read_quota_state();
+    if (!empty($s['lastAt']) && (time() - (int) $s['lastAt']) < max(60, $interval)) {
+        return;
+    }
+    $lock = @fopen(state_dir() . '/quota.lock', 'c');
+    if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
+        if ($lock !== false) {
+            fclose($lock);
+        }
+        return;
+    }
+    @set_time_limit(0);
+    @ignore_user_abort(true);
+    if (function_exists('fastcgi_finish_request')) {
+        fastcgi_finish_request();
+    }
+    try {
+        $q = quota_check(true, 2);
+        zlog('quota heartbeat: ' . ($q['state'] ?? '?')
+            . ' status=' . ($q['lastStatus'] ?? 0));
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+
 function note_success(): void
 {
     $state = read_rotate_state();
@@ -1812,12 +2017,14 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     if ($upstreamStatus === 429) {
         // The API explains why it refused; without this the log only said "429".
         zlog('upstream 429 body: ' . substr(preg_replace('/\s+/', ' ', $prefix), 0, 240));
+        note_quota(429);
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
         }
         handle_429();
     } elseif ($upstreamStatus > 0 && $upstreamStatus < 400) {
         note_success();
+        note_quota($upstreamStatus);
     }
     return;
 }
