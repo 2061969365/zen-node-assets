@@ -28,8 +28,26 @@ let script;
 try {
   script = new vm.Script(src, { filename: file });
 } catch (e) {
-  console.error(`FAIL parse: ${e.message}`);
-  process.exit(1);
+  if (/Illegal return statement/.test(e.message)) {
+    // Node wraps a CommonJS module body in a function, so a top-level `return`
+    // -- used by the CPU-governor helper entry in warp-wireproxy-cpu -- is legal
+    // at runtime but not in a bare script. Re-parse with the same wrapper.
+    try {
+      // The shebang is only legal as the first line of a script, not inside a
+      // function body, so drop it before wrapping.
+      const body = src.replace(/^#![^\n]*\n/, '');
+      script = new vm.Script(
+        `(function(exports, require, module, __filename, __dirname){\n${body}\n})`,
+        { filename: file },
+      );
+    } catch (e2) {
+      console.error(`FAIL parse: ${e2.message}`);
+      process.exit(1);
+    }
+  } else {
+    console.error(`FAIL parse: ${e.message}`);
+    process.exit(1);
+  }
 }
 
 // Walk the AST via the inspector-free route: reuse V8's own compilation by

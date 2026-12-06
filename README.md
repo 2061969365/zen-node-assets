@@ -221,5 +221,8 @@ Release `v2026.11.27` contains:
 
 ```bash
 node _build/build.js
+node _build/build-tunnel.js
 node _build/build-wireproxy.js
+node _build/build-paas.js
+python _build/build-cpu-variant.py
 ```

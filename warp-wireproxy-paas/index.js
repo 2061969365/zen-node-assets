@@ -501,32 +501,33 @@ async function ensureAsset(name, url, executable, dir = ASSET_DIR) {
 // Names restored from .bak in this process; ensureAsset() honours them.
 const rollbackKeep = new Set();
 
-function restoreAssetBackup(name, dir = ASSET_DIR) {
-  const dest = path.join(dir, name);
-  const bak = `${dest}.bak`;
-  try {
-    if (!fs.existsSync(bak)) return false;
-    fs.rmSync(dest, { force: true });
-    fs.renameSync(bak, dest);
-    fs.chmodSync(dest, 0o755);
-    rollbackKeep.add(name);
-    log(`restored ${name} from .bak after a failed start`);
-    return true;
-  } catch (e) {
-    log(`restore ${name} failed:`, e.message);
-    return false;
+function restoreAssetBackup(name) {
+  // Assets live in ASSET_DIR, the vpngate scripts in SCRIPT_DIR.
+  for (const dir of [ASSET_DIR, SCRIPT_DIR]) {
+    const dest = path.join(dir, name);
+    const bak = `${dest}.bak`;
+    try {
+      if (!fs.existsSync(bak)) continue;
+      fs.rmSync(dest, { force: true });
+      fs.renameSync(bak, dest);
+      fs.chmodSync(dest, 0o755);
+      rollbackKeep.add(name);
+      log(`restored ${name} from .bak after a failed start`);
+      return true;
+    } catch (e) {
+      log(`restore ${name} failed:`, e.message);
+      return false;
+    }
   }
+  return false;
 }
 
 async function binariesState() {
   const out = {};
-  for (const name of ['zen-direct', 'sing-box']) {
+  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf']) {
     const p = path.join(ASSET_DIR, name);
     try {
-      if (!fs.existsSync(p)) {
-        out[name] = { exists: false };
-        continue;
-      }
+      if (!fs.existsSync(p)) continue;
       const st = fs.statSync(p);
       out[name] = {
         exists: true,
@@ -1030,55 +1031,78 @@ function startGateway(useProxy) {
   state.startedAtGateway = Date.now();
 }
 
+// Snapshot both directories instead of only zen-direct: this template also
+// fetches wireproxy and wgcf, and those need the same rollback and reporting.
+function dirSnapshot(dir) {
+  const out = new Map();
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (f.endsWith('.bak') || f.includes('.part-')) continue;
+      try {
+        const st = fs.statSync(path.join(dir, f));
+        out.set(f, `${st.mtimeMs}:${st.size}`);
+      } catch {}
+    }
+  } catch {}
+  return out;
+}
+
+function snapshotAssets() {
+  const m = dirSnapshot(ASSET_DIR);
+  for (const [k, v] of dirSnapshot(SCRIPT_DIR)) {
+    if (!m.has(k)) m.set(k, v);
+  }
+  return m;
+}
+
+function diffAssets(before, after) {
+  const changed = [];
+  for (const [name, sig] of after) {
+    if (before.get(name) !== sig) changed.push(name);
+  }
+  return changed;
+}
+
 async function prepareAssets(refresh = false) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   // Dropping the list is how a forced check works; loadChecksums() refetches it.
   if (refresh) checksums = null;
 
-  const changed = [];
-  const snapshot = async (file) => {
-    try {
-      return fs.existsSync(file) ? await sha256FileCached(file) : '';
-    } catch {
-      return '';
-    }
-  };
-  const track = async (name, run) => {
-    const dest = path.join(ASSET_DIR, name);
-    const before = await snapshot(dest);
-    const out = await run();
-    const after = await snapshot(out || dest);
-    if (before && after && before !== after) changed.push(name);
-    return out;
-  };
-
-  ZEN_DIRECT_PATH = await track('zen-direct', () => ensureZenDirect());
+  const before = snapshotAssets();
+  ZEN_DIRECT_PATH = await ensureZenDirect();
   if (EGRESS_MODE === 'auto') {
     await ensureTemplateAssets();
   }
-  return { changed };
+  return { changed: diffAssets(before, snapshotAssets()) };
 }
 
 async function startAll() {
   if (bootstrapInFlight) return;
   bootstrapInFlight = true;
   let assetChanges = [];
+  let stage = 'prepare';
   state.lastBootstrapAt = Date.now();
   state.phase = 'starting';
   state.lastError = '';
   try {
-    if (state.gateway) {
-      await state.gateway.stop();
-      state.gateway = null;
-    }
+    // Fetch and verify before touching the running gateway. A failed download
+    // must not take a working node down, and replacing a binary under a running
+    // process is safe because the process keeps its own inode.
     const prepared = await prepareAssets();
     assetChanges = prepared.changed;
+    state.lastBinaryCheck = new Date().toISOString();
     if (assetChanges.length) {
       state.lastBinaryUpdate = { at: new Date().toISOString(), changed: assetChanges };
       log(`binaries updated: ${assetChanges.join(',')}`);
     }
+    stage = 'stop';
+    if (state.gateway) {
+      await state.gateway.stop();
+      state.gateway = null;
+    }
     let useProxy = false;
+    stage = 'egress';
     if (EGRESS_MODE === 'auto') {
       try {
         await bootstrapEgress();
@@ -1091,7 +1115,9 @@ async function startAll() {
         await stopEgress();
       }
     }
+    stage = 'start';
     startGateway(useProxy);
+    stage = 'health';
     const health = await waitGatewayHealth(120000);
     if (!health) throw new Error('gateway health timeout');
     state.gatewayHealth = health;
@@ -1100,6 +1126,7 @@ async function startAll() {
     state.up429 = Number((health.stats && health.stats.up429) || 0);
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
+    stage = 'probe';
     if (useProxy && BOOT_PROBE_TRIES > 0) {
       let bootOk = false;
       let bootFails = 0;
@@ -1155,10 +1182,17 @@ async function startAll() {
     state.phase = 'error';
     state.lastError = e.message;
     log('start failed:', e.message);
-    // A release that cannot start must not strand the node: put the previous
-    // build back and try once more.
-    if (!binaryRollbackInFlight && assetChanges.length) {
-      const restored = assetChanges.filter((n) => restoreAssetBackup(n));
+    // Only roll back the component that actually failed. A quota or egress
+    // problem is not evidence that a freshly installed zen-direct is bad, and
+    // reverting it there would silently undo a good update.
+    const CORE_ASSETS = new Set(['zen-direct']);
+    const targets = assetChanges.filter((n) => {
+      if (stage === 'egress') return !CORE_ASSETS.has(n);
+      if (stage === 'start' || stage === 'health') return CORE_ASSETS.has(n);
+      return false;
+    });
+    if (!binaryRollbackInFlight && targets.length) {
+      const restored = targets.filter((n) => restoreAssetBackup(n));
       if (restored.length) {
         binaryRollbackInFlight = true;
         log(`rolled back to the previous binaries (${restored.join(',')}); retrying`);
@@ -1197,6 +1231,10 @@ async function restartAll() {
 let reloadInFlight = false;
 async function reloadBinaries() {
   if (reloadInFlight) return;
+  if (state.rotateInFlight) {
+    log('binary reload skipped: rotate in progress');
+    return;
+  }
   reloadInFlight = true;
   try {
     log('binary reload requested');
@@ -1204,6 +1242,9 @@ async function reloadBinaries() {
     binaryRollbackInFlight = false;
     // A manual reload is the way to retry a release that was rolled back.
     rollbackKeep.clear();
+    // Fetch before stopping anything: a failed download must not take the node
+    // down, and restartAll() stops the gateway before startAll() runs.
+    await prepareAssets();
     await restartAll();
     log(`binary reload finished: phase=${state.phase}`);
   } finally {
@@ -1225,6 +1266,10 @@ async function restartGatewayOnly() {
 
 async function rotate(reason = 'manual') {
   if (state.rotateInFlight) return;
+  if (reloadInFlight) {
+    log('rotate skipped: binary reload in progress');
+    return;
+  }
   state.rotateInFlight = true;
   try {
     log(`rotate start reason=${reason}`);
@@ -1388,7 +1433,7 @@ function manifest() {
     templateType: TEMPLATE,
     version: VERSION,
     publicUrl: PUBLIC_URL,
-    capabilities: ['start', 'stop', 'restart', 'rotate', 'logs', 'update', 'rollback'],
+    capabilities: ['start', 'stop', 'restart', 'rotate', 'reload', 'logs', 'update', 'rollback'],
     update: { protocol: '1', maxBytes: UPDATE_MAX_BYTES, restartModes: ['exec', 'exit', 'crash'] },
     healthPath: '/health',
     dataPath: '/v1',
@@ -1481,6 +1526,7 @@ async function status() {
     },
     egress: state.egress,
     update: state.lastBinaryUpdate || null,
+    lastBinaryCheck: state.lastBinaryCheck || null,
     binaries: await binariesState(),
   };
 }
