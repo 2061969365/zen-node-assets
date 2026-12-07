@@ -209,6 +209,9 @@ if 'start_warp' in src:
             'quota is probed, not assumed': 'function probe_quota' in src,
             'probe rotates on 429': 'quota_check' in src and '$rotateOn429' in src,
             'quota heartbeat is throttled': 'QUOTA_PROBE_SEC' in src,
+            'heartbeat leaves the lock to the probe': (
+                'flock(' not in src.split('function quota_heartbeat')[1].split('\nfunction ')[0]
+            ) if 'function quota_heartbeat' in src else False,
             'quota is reported': "'quota' => read_quota_state()" in src,
             'served requests update the quota view': 'note_quota' in src,
             'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,

@@ -1864,26 +1864,17 @@ function quota_heartbeat(): void
     if (!empty($s['lastAt']) && (time() - (int) $s['lastAt']) < max(60, $interval)) {
         return;
     }
-    $lock = @fopen(state_dir() . '/quota.lock', 'c');
-    if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-        if ($lock !== false) {
-            fclose($lock);
-        }
-        return;
-    }
+    // Do not take quota.lock here: quota_check() owns it. Holding it across the
+    // call made the inner flock fail, so every heartbeat reported "busy" and the
+    // probe never ran.
     @set_time_limit(0);
     @ignore_user_abort(true);
     if (function_exists('fastcgi_finish_request')) {
         fastcgi_finish_request();
     }
-    try {
-        $q = quota_check(true, 2);
-        zlog('quota heartbeat: ' . ($q['state'] ?? '?')
-            . ' status=' . ($q['lastStatus'] ?? 0));
-    } finally {
-        flock($lock, LOCK_UN);
-        fclose($lock);
-    }
+    $q = quota_check(true, 2);
+    zlog('quota heartbeat: ' . ($q['state'] ?? '?')
+        . ' status=' . ($q['lastStatus'] ?? 0));
 }
 
 
