@@ -157,6 +157,8 @@ const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null
 // egress is rotated. 429 is a per-session free-quota answer, so rotating first
 // burned a 30-60s pool walk for a condition that a new session clears.
 const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
+// Periodic real-completion probe. 3600 = hourly; 0 disables it.
+const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
@@ -740,6 +742,118 @@ async function probeChat() {
   return httpPostJson(ZEN_PORT, '/v1/chat/completions', body, BOOT_PROBE_TIMEOUT_SEC * 1000);
 }
 
+// A 200 alone proves nothing: the gateway can answer with an error envelope or
+// an empty stream. Only a choices array is evidence of a real completion.
+function probeBodyLooksLikeCompletion(text) {
+  return /"choices"\s*:/.test(String(text || ''));
+}
+
+function probeBodySnippet(text) {
+  return String(text || '').slice(0, 160);
+}
+
+function recordProbe(context, status, ok, extra) {
+  const e = extra || {};
+  state.lastProbeAt = Date.now();
+  state.lastProbe = {
+    at: new Date(state.lastProbeAt).toISOString(),
+    context,
+    status: Number(status) || 0,
+    ok: !!ok,
+    fake: !ok && Number(status) === 200,
+    attempt: Number(e.attempt) || 0,
+    latencyMs: Number(e.latencyMs) || 0,
+    body: probeBodySnippet(e.body),
+  };
+}
+
+let probeInFlight = false;
+// Same recovery ladder as the boot probe, for rotate and periodic checks.
+// Runs at most one probe at a time and never calls rotate(), so the caller can
+// hold state.rotateInFlight while it runs.
+async function probeChatWithRecovery(context) {
+  if (probeInFlight) {
+    log(`probe (${context}) skipped: another probe is in flight`);
+    return false;
+  }
+  probeInFlight = true;
+  try {
+    let sessionResets = 0;
+    let rotations = 0;
+    let attempt = 0;
+    let lastStatus = 0;
+    let lastLatencyMs = 0;
+    let lastBody = '';
+    for (attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+      const startedAt = Date.now();
+      let r = null;
+      let err = null;
+      try {
+        r = await probeChat();
+      } catch (e) {
+        err = e;
+      }
+      lastLatencyMs = Date.now() - startedAt;
+      lastStatus = r ? r.status : 0;
+      lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
+      if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
+        recordProbe(context, 200, true, { attempt, latencyMs: lastLatencyMs });
+        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
+        return true;
+      }
+      if (lastStatus === 200) {
+        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+      } else {
+        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+      }
+      if (attempt >= BOOT_PROBE_TRIES) break;
+      // A 429 is a per-session answer: clear the session first, and only walk
+      // the egress pool once those resets are spent.
+      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+        sessionResets++;
+        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
+        try {
+          await resetGatewaySession();
+        } catch (e) {
+          log('probe session reset failed:', (e && e.message) || String(e));
+        }
+        continue;
+      }
+      if (lastStatus === 429 && EGRESS_MODE === 'auto' && rotations < BOOT_PROBE_MAX_ROTATE) {
+        rotations++;
+        log(`probe rotating egress for 429 (${rotations}/${BOOT_PROBE_MAX_ROTATE})`);
+        try {
+          await rotateEgress('probe');
+        } catch (e) {
+          log('probe rotate failed:', (e && e.message) || String(e));
+          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+          continue;
+        }
+        if (state.gateway) await state.gateway.stop();
+        startGateway(true);
+        const health = await waitGatewayHealth(120000);
+        if (!health) {
+          log('probe rotate: gateway health timeout');
+          break;
+        }
+        state.gatewayHealth = health;
+        state.runId = health.run_id || state.runId;
+        state.egressIp = health.egress_ip || state.egress.ip || '';
+        state.up429 = Number((health.stats && health.stats.up429) || 0);
+        state.up429Base = state.up429;
+        state.lastRotateAt = Date.now();
+        continue;
+      }
+      if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+    }
+    recordProbe(context, lastStatus, false, { attempt, latencyMs: lastLatencyMs, body: lastBody });
+    log(`probe (${context}) failed after ${attempt} attempt(s): status=${lastStatus} ${probeBodySnippet(lastBody)}`);
+    return false;
+  } finally {
+    probeInFlight = false;
+  }
+}
+
 // An HTTP proxy needs CONNECT for https targets; sending an absolute
 // https:// URL in a plain GET only ever works for http.
 function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
@@ -859,6 +973,8 @@ const state = {
   up429: 0,
   up429Base: 0,
   lastRotateAt: 0,
+  lastProbe: null,
+  lastProbeAt: 0,
   rotateInFlight: false,
   lastBootstrapAt: 0,
   lastEgressCheck: 0,
@@ -1159,27 +1275,42 @@ async function startAll(carriedAssetChanges = []) {
       let bootFails = 0;
       let bootRotations = 0;
       let sessionResets = 0;
+      let bootAttempt = 0;
+      let lastStatus = 0;
+      let lastLatencyMs = 0;
+      let lastBody = '';
       for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+        bootAttempt = attempt;
+        const startedAt = Date.now();
         let r = null;
+        let err = null;
         try {
           r = await probeChat();
         } catch (e) {
+          err = e;
           log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
         }
-        const code = r ? r.status : 0;
-        if (code === 200) {
+        lastLatencyMs = Date.now() - startedAt;
+        lastStatus = r ? r.status : 0;
+        lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
+        if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
           bootOk = true;
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200`);
+          recordProbe('boot', 200, true, { attempt, latencyMs: lastLatencyMs });
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
           break;
         }
         bootFails++;
-        log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${code} ${r ? r.body.slice(0, 160) : ''}`);
+        if (lastStatus === 200) {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+        } else {
+          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+        }
         if (attempt >= BOOT_PROBE_TRIES) break;
         // A 429 is a per-session free-quota answer, so the first reaction must
         // be a fresh session on the same exit -- not a 30-60s node rotation
         // that lands on an equally exhausted node. Only rotate once the session
         // retries are spent.
-        if (code === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
+        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
           sessionResets++;
           log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
           try {
@@ -1189,7 +1320,7 @@ async function startAll(carriedAssetChanges = []) {
           }
           continue;
         }
-        const canRotate = code === 429
+        const canRotate = lastStatus === 429
           && bootFails >= BOOT_PROBE_ROTATE_MIN
           && bootRotations < BOOT_PROBE_MAX_ROTATE;
         if (!canRotate) {
@@ -1216,7 +1347,10 @@ async function startAll(carriedAssetChanges = []) {
         state.egressIp = h2.egress_ip || state.egress.ip || '';
         state.lastRotateAt = Date.now();
       }
-      if (!bootOk) throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+      if (!bootOk) {
+        recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
+        throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+      }
     }
     state.phase = 'running';
     log(`running template=${TEMPLATE} node=${NODE_ID} egress=${useProxy ? state.egress.ip : 'direct'} run=${state.runId}`);
@@ -1341,6 +1475,10 @@ async function rotate(reason = 'manual') {
     state.up429Base = state.up429;
     state.lastRotateAt = Date.now();
     log(`rotate done reason=${reason} egress=${state.egress.ip || state.egressIp}`);
+    if (!(await probeChatWithRecovery('rotate'))) {
+      state.lastError = 'chat probe after rotate failed';
+      log('rotate: chat probe after rotate failed (rotation itself kept)');
+    }
   } catch (e) {
     state.lastError = e.message;
     log('rotate failed:', e.message);
@@ -1439,6 +1577,19 @@ function startWatchdog() {
       log('watchdog: max run reached, rotating');
       await rotate('maxrun');
     }
+
+    if (PROBE_CHAT_INTERVAL_SEC > 0 && state.phase === 'running'
+      && !state.rotateInFlight && !bootstrapInFlight && !reloadInFlight
+      && Date.now() - (state.lastProbeAt || state.startedAtGateway || state.startedAt) >= PROBE_CHAT_INTERVAL_SEC * 1000) {
+      // Hold the same flag the control endpoints check, so a manual /rotate or
+      // /stop answers 409 instead of racing the probe.
+      state.rotateInFlight = true;
+      try {
+        if (state.phase === 'running') await probeChatWithRecovery('periodic');
+      } finally {
+        state.rotateInFlight = false;
+      }
+    }
   }, 15000);
 }
 
@@ -1490,6 +1641,8 @@ function manifest() {
     update: { protocol: '1', maxBytes: UPDATE_MAX_BYTES, restartModes: ['exec', 'exit', 'crash'] },
     healthPath: '/health',
     dataPath: '/v1',
+    probe: state.lastProbe || null,
+    probeIntervalSec: PROBE_CHAT_INTERVAL_SEC,
   };
 }
 
@@ -1582,6 +1735,7 @@ async function status() {
     update: state.lastBinaryUpdate || null,
     lastBinaryCheck: state.lastBinaryCheck || null,
     binaries: await binariesState(),
+    probe: state.lastProbe || null,
   };
 }
 
