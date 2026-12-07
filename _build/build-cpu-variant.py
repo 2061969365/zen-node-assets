@@ -291,6 +291,14 @@ function startCpuGovernor() {
     log('cpu governor: ' + cpuGovernor.lastError);
     return;
   }
+  // startAll() runs on every restart/reload, so without this guard each cycle
+  // would spawn another governor helper and they would all fight over SIGSTOP.
+  if (cpuGovernor.helperPid > 0) {
+    try {
+      process.kill(cpuGovernor.helperPid, 0);
+      return;
+    } catch {}
+  }
   try {
     const helper = spawn(process.execPath, [__filename], {
       env: Object.assign({}, process.env, { __ZEN_CPU_GOVERNOR: '1' }),

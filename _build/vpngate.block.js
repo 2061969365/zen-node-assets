@@ -429,6 +429,11 @@ handleControl = async function (req, res, u) {
   if (p === '/vpngate' || p.startsWith('/vpngate/')) {
     if (!authOk(req)) return json(res, 401, { error: 'unauthorized' });
     if (req.method === 'POST' && p === '/vpngate/refresh') {
+      // A manual trigger must not answer 202 when the refresh it asks for will
+      // be dropped by the guard inside refreshVpngatePool().
+      if (vpngateRefreshing || state.rotateInFlight || bootstrapInFlight || state.updating) {
+        return json(res, 409, { error: 'busy' });
+      }
       json(res, 202, { refreshing: true, pool: vpngatePoolSize(), intervalSec: VPNGATE_REFRESH_SEC });
       refreshVpngatePool('manual').catch((e) => log('manual refresh failed:', e.message));
       return;

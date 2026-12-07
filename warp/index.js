@@ -1254,6 +1254,7 @@ async function restartAll() {
 
 // Manual binary refresh. Drops the cached release list, restarts everything so
 // prepareAssets() re-checks each file, and reports what changed in /status.
+let maintenanceInFlight = false;
 let reloadInFlight = false;
 async function reloadBinaries() {
   if (reloadInFlight) return;
@@ -1294,6 +1295,10 @@ async function rotate(reason = 'manual') {
   if (state.rotateInFlight) return;
   if (reloadInFlight) {
     log('rotate skipped: binary reload in progress');
+    return;
+  }
+  if (bootstrapInFlight) {
+    log('rotate skipped: bootstrap in progress');
     return;
   }
   state.rotateInFlight = true;
@@ -1571,7 +1576,9 @@ async function handleControl(req, res, u) {
     if (req.method === 'GET' && p === '/manifest') return json(res, 200, manifest());
     if (req.method === 'GET' && p === '/status') return json(res, 200, await status());
     if (req.method === 'POST' && p === '/reload') {
-      if (bootstrapInFlight || reloadInFlight) return json(res, 409, { error: 'busy' });
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
       reloadBinaries().catch((e) => log('reload error:', e.message));
       return json(res, 202, {
         ok: true,
@@ -1583,26 +1590,45 @@ async function handleControl(req, res, u) {
       return json(res, 200, { lines: ring.slice(-tail) });
     }
     if (req.method === 'POST' && p === '/start') {
-      if (state.phase === 'running' || state.phase === 'starting' || bootstrapInFlight) return json(res, 409, { error: 'already running' });
-      startAll().catch((e) => log('start error:', e.message));
+      if (maintenanceInFlight || bootstrapInFlight || state.phase === 'running' || state.phase === 'starting') {
+        return json(res, 409, { error: 'already running' });
+      }
+      maintenanceInFlight = true;
+      startAll()
+        .catch((e) => log('start error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/stop') {
-      stopAll().catch((e) => log('stop error:', e.message));
+      if (maintenanceInFlight || bootstrapInFlight) return json(res, 409, { error: 'busy' });
+      maintenanceInFlight = true;
+      stopAll()
+        .catch((e) => log('stop error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/restart') {
       // startAll() returns immediately while bootstrapInFlight is set, so a
       // restart during a boot would stop the gateway and never start it again.
-      if (bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
+      // maintenanceInFlight also covers the stopAll() window, before startAll()
+      // has set bootstrapInFlight.
+      if (maintenanceInFlight || bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
         return json(res, 409, { error: 'busy' });
       }
-      restartAll().catch((e) => log('restart error:', e.message));
+      maintenanceInFlight = true;
+      restartAll()
+        .catch((e) => log('restart error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/rotate') {
-      if (state.rotateInFlight || reloadInFlight) return json(res, 409, { error: 'busy' });
-      rotate('manual').catch((e) => log('rotate error:', e.message));
+      if (maintenanceInFlight || bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
+      maintenanceInFlight = true;
+      rotate('manual')
+        .catch((e) => log('rotate error:', e.message))
+        .finally(() => { maintenanceInFlight = false; });
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/update') return handleUpdate(req, res);
@@ -1921,6 +1947,9 @@ function scheduleRestart(mode) {
     doRestart(mode).catch((e) => {
       log('self-update restart failed:', e.message);
       state.restarting = false;
+      // Leaving this set blocks every later POST, including update and rollback,
+      // so a failed restart would lock the control API until the process dies.
+      state.updating = false;
     });
   }, 300);
   timer.unref();

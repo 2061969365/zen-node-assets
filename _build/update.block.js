@@ -112,6 +112,9 @@ function scheduleRestart(mode) {
     doRestart(mode).catch((e) => {
       log('self-update restart failed:', e.message);
       state.restarting = false;
+      // Leaving this set blocks every later POST, including update and rollback,
+      // so a failed restart would lock the control API until the process dies.
+      state.updating = false;
     });
   }, 300);
   timer.unref();
