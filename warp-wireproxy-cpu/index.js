@@ -1854,7 +1854,7 @@ async function handleControl(req, res, u) {
     if (req.method === 'GET' && p === '/manifest') return json(res, 200, manifest());
     if (req.method === 'GET' && p === '/status') return json(res, 200, await status());
     if (req.method === 'POST' && p === '/reload') {
-      if (bootstrapInFlight) return json(res, 409, { error: 'busy' });
+      if (bootstrapInFlight || reloadInFlight) return json(res, 409, { error: 'busy' });
       reloadBinaries().catch((e) => log('reload error:', e.message));
       return json(res, 202, {
         ok: true,
@@ -1866,7 +1866,7 @@ async function handleControl(req, res, u) {
       return json(res, 200, { lines: ring.slice(-tail) });
     }
     if (req.method === 'POST' && p === '/start') {
-      if (state.phase === 'running' || state.phase === 'starting') return json(res, 409, { error: 'already running' });
+      if (state.phase === 'running' || state.phase === 'starting' || bootstrapInFlight) return json(res, 409, { error: 'already running' });
       startAll().catch((e) => log('start error:', e.message));
       return json(res, 202, { ok: true });
     }
@@ -1875,10 +1875,16 @@ async function handleControl(req, res, u) {
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/restart') {
+      // startAll() returns immediately while bootstrapInFlight is set, so a
+      // restart during a boot would stop the gateway and never start it again.
+      if (bootstrapInFlight || state.rotateInFlight || reloadInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
       restartAll().catch((e) => log('restart error:', e.message));
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/rotate') {
+      if (state.rotateInFlight || reloadInFlight) return json(res, 409, { error: 'busy' });
       rotate('manual').catch((e) => log('rotate error:', e.message));
       return json(res, 202, { ok: true });
     }
