@@ -554,11 +554,18 @@ function findZenDirect() {
   return '';
 }
 
-async function ensureZenDirect() {
-  const local = findZenDirect();
-  if (local) {
-    try { fs.chmodSync(local, 0o755); } catch {}
-    return local;
+// A manual reload makes the release the source of truth for the rest of the
+// process. Without this a stale `zen-direct` shipped next to index.js keeps
+// winning the lookup and the reload reports success while the old binary runs.
+let zenDirectReleasePinned = false;
+async function ensureZenDirect(refresh = false) {
+  if (refresh) zenDirectReleasePinned = true;
+  if (!zenDirectReleasePinned) {
+    const local = findZenDirect();
+    if (local) {
+      try { fs.chmodSync(local, 0o755); } catch {}
+      return local;
+    }
   }
   if (env.ZEN_DIRECT_URL) return ensureAsset('zen-direct', env.ZEN_DIRECT_URL, true);
   return ensureAsset('zen-direct', `${ASSETS_BASE_URL}/zen-direct`, true);
@@ -1076,7 +1083,7 @@ async function prepareAssets(refresh = false) {
   if (refresh) checksums = null;
 
   const before = snapshotAssets();
-  ZEN_DIRECT_PATH = await ensureZenDirect();
+  ZEN_DIRECT_PATH = await ensureZenDirect(refresh);
   if (EGRESS_MODE === 'auto') {
     SINGBOX_PATH = await ensureAsset('sing-box', `${ASSETS_BASE_URL}/sing-box`, true);
     await ensureTemplateAssets();
@@ -1265,13 +1272,12 @@ async function reloadBinaries() {
   reloadInFlight = true;
   try {
     log('binary reload requested');
-    checksums = null;
     binaryRollbackInFlight = false;
     // A manual reload is the way to retry a release that was rolled back.
     rollbackKeep.clear();
     // Fetch before stopping anything: a failed download must not take the node
     // down, and restartAll() stops the gateway before startAll() runs.
-    await prepareAssets();
+    await prepareAssets(true);
     await restartAll();
     log(`binary reload finished: phase=${state.phase}`);
   } finally {
