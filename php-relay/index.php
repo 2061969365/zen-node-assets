@@ -1787,6 +1787,11 @@ function quota_check(bool $rotateOn429 = true, int $tries = 2): array
     try {
         $s = read_quota_state();
         $s['lastAt'] = time();
+        $s['state'] = 'probing';
+        // Persist the attempt before the network call. Without this, a probe cut
+        // short by the worker timeout left lastAt untouched and every following
+        // health check started another one.
+        write_quota_state($s);
         for ($i = 0; $i < max(1, $tries); $i++) {
             $r = probe_quota();
             $s['lastStatus'] = $r['status'];
