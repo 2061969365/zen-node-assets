@@ -261,6 +261,57 @@ function stop_warp(float $budgetSec = 10.0): bool
     return !$stillUp;
 }
 
+/**
+ * PIDs that hold a LISTEN socket on $port, matched by process name.
+ *
+ * The pid file can go stale: a failed spawn overwrites it, or the host starts
+ * the process outside PHP. Killing only that pid then leaves the real gateway
+ * serving while the new file sits unused on disk.
+ */
+function listener_pids(int $port, string $needle): array
+{
+    $inodes = [];
+    foreach (['/proc/net/tcp', '/proc/net/tcp6'] as $file) {
+        $lines = @file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (!is_array($lines)) {
+            continue;
+        }
+        foreach (array_slice($lines, 1) as $line) {
+            $f = preg_split('/\s+/', trim($line));
+            if (!is_array($f) || count($f) < 10 || strtoupper($f[3]) !== '0A') {
+                continue;
+            }
+            $pos = strrpos($f[1], ':');
+            if ($pos === false || (int) hexdec(substr($f[1], $pos + 1)) !== $port) {
+                continue;
+            }
+            if ($f[9] !== '0') {
+                $inodes[$f[9]] = true;
+            }
+        }
+    }
+    if (!$inodes) {
+        return [];
+    }
+    $pids = [];
+    foreach (@glob('/proc/[0-9]*', GLOB_ONLYDIR) ?: [] as $dir) {
+        $comm = @file_get_contents($dir . '/comm');
+        if (!is_string($comm) || stripos($comm, $needle) === false) {
+            continue;
+        }
+        foreach (@glob($dir . '/fd/*') ?: [] as $fd) {
+            $target = @readlink($fd);
+            if (is_string($target)
+                && preg_match('/^socket:\[(\d+)\]$/', $target, $m)
+                && isset($inodes[$m[1]])) {
+                $pids[] = (int) basename($dir);
+                break;
+            }
+        }
+    }
+    return $pids;
+}
+
 /** Stop the gateway and wait for its port as well. */
 function stop_gateway(float $budgetSec = 8.0): bool
 {
@@ -281,8 +332,12 @@ function stop_gateway(float $budgetSec = 8.0): bool
         usleep(200000);
     }
 
-    if ($pid > 0) {
-        @exec('kill -9 ' . $pid . ' 2>/dev/null');
+    // The pid file is not authoritative: kill whatever actually owns the port.
+    foreach (listener_pids($port, 'zen-direct') as $p) {
+        if ($p !== $pid) {
+            zlog("stop_gateway: listener pid {$p} (pid file had {$pid})");
+        }
+        @exec('kill -9 ' . $p . ' 2>/dev/null');
     }
     $deadline = microtime(true) + $budgetSec / 2;
     while (microtime(true) < $deadline) {
@@ -586,6 +641,19 @@ function maybe_update_binaries(bool $force = false): array
         }
     }
 
+    // A replaced file does not mean the running process changed: a previous
+    // stop can fail, and a host can start the binary outside PHP. If the file
+    // is newer than the last successful boot, the listener is stale and has to
+    // be restarted even though the checksum already matches the release.
+    $binPath = $dir . '/zen-direct';
+    $donePath = $dir . '/boot.done';
+    if (!in_array('zen-direct', $changed, true)
+        && @is_file($binPath) && @is_file($donePath)
+        && @filemtime($binPath) > @filemtime($donePath)) {
+        $changed[] = 'zen-direct';
+        zlog('update: zen-direct on disk is newer than the running boot; restarting');
+    }
+
     $state['lastCheck'] = time();
     $state['lastChanged'] = $changed;
     $state['expected'] = array_intersect_key(release_sums(), array_flip(['usque', 'zen-direct']));
@@ -856,6 +924,13 @@ function start_gateway(): array
     if (!wait_port($port, 200, 250000)) {
         $res['reason'] = "zen-direct (pid {$pid}) never listened on {$port}; see /log";
         return $res;
+    }
+    // Trust the listener, not the spawn: a concurrent or failed spawn can leave
+    // the pid file pointing at a process that already exited.
+    $real = listener_pids($port, 'zen-direct');
+    if ($real && (int) $real[0] !== (int) $pid) {
+        @file_put_contents($dir . '/zen-direct.pid', $real[0] . "\n");
+        zlog("zen-direct pid corrected {$pid} -> {$real[0]}");
     }
     $res['ok'] = true;
     return $res;

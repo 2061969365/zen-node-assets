@@ -181,6 +181,8 @@ if 'start_warp' in src:
         'a rollback is not undone by the next sync': 'rollback_pinned' in src,
         'a swap requires the old process to stop': 'did not stop' in src,
         'gateway stop escalates to kill -9': src.count('still open after kill -9') >= 2,
+        'a stale pid file is not trusted': 'function listener_pids' in src and "'/proc/net/tcp'" in src,
+        'a replaced file restarts the old process': 'newer than the running boot' in src,
         'update check is throttled': 'UPDATE_CHECK_SEC' in src,
         'binaries are reported': 'binaries_state' in src,
         'reload forces the check': "$path === '/reload'" in src and 'boot(true)' in src,
