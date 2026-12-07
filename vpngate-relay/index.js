@@ -777,6 +777,9 @@ async function probeChatWithRecovery(context) {
     return false;
   }
   probeInFlight = true;
+  // BOOT_PROBE_TRIES=0 disables the boot probe only; an explicit rotate/hourly
+  // probe still gets one attempt instead of recording a false failure.
+  const tries = Math.max(1, BOOT_PROBE_TRIES);
   try {
     let sessionResets = 0;
     let rotations = 0;
@@ -784,7 +787,7 @@ async function probeChatWithRecovery(context) {
     let lastStatus = 0;
     let lastLatencyMs = 0;
     let lastBody = '';
-    for (attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
+    for (attempt = 1; attempt <= tries; attempt++) {
       const startedAt = Date.now();
       let r = null;
       let err = null;
@@ -798,15 +801,15 @@ async function probeChatWithRecovery(context) {
       lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
       if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
         recordProbe(context, 200, true, { attempt, latencyMs: lastLatencyMs });
-        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
+        log(`probe (${context}) #${attempt}/${tries} -> 200 real completion ${lastLatencyMs}ms`);
         return true;
       }
       if (lastStatus === 200) {
-        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+        log(`probe (${context}) #${attempt}/${tries} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
       } else {
-        log(`probe (${context}) #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+        log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
       }
-      if (attempt >= BOOT_PROBE_TRIES) break;
+      if (attempt >= tries) break;
       // A 429 is a per-session answer: clear the session first, and only walk
       // the egress pool once those resets are spent.
       if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
@@ -819,7 +822,10 @@ async function probeChatWithRecovery(context) {
         }
         continue;
       }
-      if (lastStatus === 429 && EGRESS_MODE === 'auto' && rotations < BOOT_PROBE_MAX_ROTATE) {
+      // A direct-fallback node has no egress to rotate; restarting the gateway
+      // with proxy=true here would point it at a dead port.
+      if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
+        && !state.egressFallbackToDirect && rotations < BOOT_PROBE_MAX_ROTATE) {
         rotations++;
         log(`probe rotating egress for 429 (${rotations}/${BOOT_PROBE_MAX_ROTATE})`);
         try {
@@ -1114,7 +1120,10 @@ async function resetGatewaySession() {
     try { await state.gateway.stop(); } catch {}
     state.gateway = null;
     await sleep(500);
-    startGateway(EGRESS_MODE === 'auto');
+    // Never point the gateway at a proxy that is not serving: a direct-fallback
+    // node has stopped egress, so it must restart direct.
+    const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
+    startGateway(useProxy);
   }
   log(`gateway session reset (${count} dropped)`);
   return count;
@@ -1245,6 +1254,7 @@ async function startAll(carriedAssetChanges = []) {
     if (EGRESS_MODE === 'auto') {
       try {
         await bootstrapEgress();
+        state.egressFallbackToDirect = false;
         useProxy = true;
       } catch (e) {
         state.lastError = e.message;
@@ -1463,6 +1473,7 @@ async function rotate(reason = 'manual') {
     if (EGRESS_MODE === 'auto') {
       await rotateEgress(reason);
       if (!(await verifyEgress(60000))) throw new Error('egress check after rotate failed');
+      state.egressFallbackToDirect = false;
     }
     if (state.gateway) await state.gateway.stop();
     startGateway(EGRESS_MODE === 'auto');
@@ -1642,7 +1653,8 @@ function manifest() {
     healthPath: '/health',
     dataPath: '/v1',
     probe: state.lastProbe || null,
-    probeIntervalSec: PROBE_CHAT_INTERVAL_SEC,
+    probeChatIntervalSec: PROBE_CHAT_INTERVAL_SEC,
+    egressProbeIntervalSec: PROBE_INTERVAL_SEC,
   };
 }
 
