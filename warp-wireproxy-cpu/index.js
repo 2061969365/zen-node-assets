@@ -1673,7 +1673,7 @@ function startHeartbeat() {
 function startWatchdog() {
   if (watchdogTimer) return;
   watchdogTimer = setInterval(async () => {
-    if (state.rotateInFlight || bootstrapInFlight) return;
+    if (state.rotateInFlight || bootstrapInFlight || reloadInFlight) return;
     if (state.phase === 'error' && Date.now() - state.lastBootstrapAt > 60000) {
       log('watchdog: retrying bootstrap after error');
       startAll().catch((e) => log('retry failed:', e.message));
