@@ -1,12 +1,12 @@
 # zen-node-assets
 
-Five single-file deployment entries for a Node.js host with one random public `PORT`:
+Three single-file deployment entries for a Node.js host with one random public `PORT`:
 
 - `vpngate/index.js` — VPNGate (sing-box `openvpn-client`) egress
-- `vpngate-relay/index.js` — VPNGate egress + TUIC / VLESS Reality inbounds ([docs](docs/relay.md))
-- `vpngate-cf/index.js` — VPNGate egress + VLESS WS over Cloudflare Tunnel ([docs](docs/cf.md))
 - `warp/index.js` — Cloudflare WARP (wgcf + sing-box `wireguard`) egress
 - `warp-wireproxy/index.js` — Cloudflare WARP (wgcf + `wireproxy`, lowest memory) egress
+
+The cf, relay, tunnel, lite, paas and cpu variants are archived under `_build/legacy/` and `docs/legacy/`; they are not built or shipped.
 
 Each file is the only thing you put on the host. On first start it downloads its runtime assets from the public Release `v2026.11.27` into `./.zen/`, verifies SHA256, and starts the gateway.
 
@@ -28,7 +28,7 @@ No root, no `package.json`, no `npm install`, no Dockerfile.
 |---|---|---|---|
 | `PORT` | yes | — | platform port; also reads `SERVER_PORT` / `P_SERVER_PORT` (Pterodactyl/KataBump) |
 | `NODE_TOKEN` | no | fixed default | management bearer; `NODE_TOKEN` env overrides; effective value is written to `./.zen/node-token` |
-| `NODE_ID` | no | `vpngate-1` / `vpngate-relay-1` / `vpngate-cf-1` / `warp-1` / `warp-wireproxy-1` | node identity |
+| `NODE_ID` | no | `vpngate-1` / `warp-1` / `warp-wireproxy-1` | node identity |
 | `PUBLIC_URL` | no | auto-detect | public URL used in the manifest |
 | `EGRESS_MODE` | no | `auto` | `auto` = VPN/WARP egress; `direct` = host egress (CI smoke) |
 | `ALLOW_DIRECT_FALLBACK` | no | vpngate `1`, warp `0`, warp-wireproxy `0` | fall back to host egress if the tunnel fails |
@@ -59,20 +59,8 @@ No root, no `package.json`, no `npm install`, no Dockerfile.
 | `SINGBOX_GOGC` | no | `50` | sing-box GC percent |
 | `WIREPROXY_GOMEMLIMIT` | no | `24MiB` | Go heap cap for wireproxy |
 | `WIREPROXY_GOGC` | no | `40` | wireproxy GC percent |
-| `RELAY_TCP_PORT` | no | `0` | `vpngate-relay`: VLESS Reality listen port; 0=off |
-| `RELAY_UDP_PORT` | no | `0` | `vpngate-relay`: TUIC listen port; 0=off |
-| `RELAY_TCP_PUBLIC_PORT` | no | = listen port | `vpngate-relay`: public TCP port for share links |
-| `RELAY_UDP_PUBLIC_PORT` | no | = listen port | `vpngate-relay`: public UDP port for share links |
-| `RELAY_HOST` | no | `PUBLIC_URL` host | `vpngate-relay`: host used in share links |
-| `RELAY_SNI` | no | `www.microsoft.com` | `vpngate-relay`: Reality handshake target |
-| `RELAY_TUIC_SNI` | no | `RELAY_SNI` | `vpngate-relay`: TUIC certificate SNI |
-| `CF_QUICK` | no | `0` | `vpngate-cf`: enable a quick `*.trycloudflare.com` tunnel |
-| `CF_TUNNEL_TOKEN` | no | — | `vpngate-cf`: named tunnel token |
-| `CF_HOSTNAME` | no | — | `vpngate-cf`: named tunnel public hostname |
-| `CF_WS_PORT` | no | `18090` | `vpngate-cf`: loopback WS inbound port |
-| `CF_WS_PATH` | no | `/ws` | `vpngate-cf`: WS path |
 
-vpngate, vpngate-relay and vpngate-cf additionally need `python3` on the host. `curl` is provisioned automatically: on hosts without curl the node downloads a static curl from the release and puts it on PATH before running the selection script. warp and warp-wireproxy need no Python, no curl and no openssl — they shell out only to the bundled `wgcf` binary. TUIC certificates (vpngate-relay) are generated in pure Node — no `openssl` needed.
+`vpngate` additionally needs `python3` on the host. `curl` is provisioned automatically: on hosts without curl the node downloads a static curl from the release and puts it on PATH before running the selection script. `warp` and `warp-wireproxy` need no Python, no curl and no openssl — they shell out only to the bundled `wgcf` binary.
 
 `NODE_TOKEN` no longer regenerates on restart: it uses `NODE_TOKEN` if set, otherwise the fixed default baked into `index.js`. The effective token is always written to `LOG_DIR/node-token`. Because the default is public in this repo, set `NODE_TOKEN` per node if the management API is reachable from untrusted networks.
 
@@ -221,8 +209,8 @@ Release `v2026.11.27` contains:
 
 ```bash
 node _build/build.js
-node _build/build-tunnel.js
 node _build/build-wireproxy.js
-node _build/build-paas.js
-python _build/build-cpu-variant.py
 ```
+
+The archived variants can be rebuilt from `_build/legacy/` by restoring their
+targets in `_build/build.js` (or running the archived script from that folder).

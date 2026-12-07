@@ -4,16 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    # A docs-only or CI-only edit does not need 13 jobs re-proving the artifacts.
+    # A docs-only or CI-only edit does not need the smoke jobs re-proving the artifacts.
     paths:
       - 'vpngate/**'
       - 'warp/**'
       - 'warp-wireproxy/**'
-      - 'vpngate-relay/**'
-      - 'vpngate-cf/**'
-      - 'warp-tunnel/**'
-      - 'vpngate-tunnel/**'
-      - 'warp-wireproxy-tunnel/**'
       - '_build/**'
       - 'scripts/**'
       - 'sha256sums.txt'
@@ -40,14 +35,6 @@ jobs:
             assets: "zen-direct sing-box wgcf sha256sums.txt"
           - template: warp-wireproxy
             assets: "zen-direct wireproxy wgcf sha256sums.txt"
-          - template: warp-tunnel
-            assets: "zen-direct sing-box wgcf cloudflared sha256sums.txt"
-          - template: vpngate-tunnel
-            assets: "zen-direct sing-box vpngate_to_singbox.py probe_and_select_vpngate.py cloudflared sha256sums.txt"
-          - template: warp-wireproxy-tunnel
-            assets: "zen-direct wireproxy wgcf cloudflared sha256sums.txt"
-          - template: warp-wireproxy-paas
-            assets: "zen-direct wireproxy wgcf sha256sums.txt"
     steps:
       - uses: actions/checkout@v4
 
@@ -62,10 +49,6 @@ jobs:
           # that is how CF_WS_DIRECT_PATH reached a live host.
           node scripts/check-undefined.js "${{ matrix.template }}/index.js"
           node scripts/check-session-reset.js "${{ matrix.template }}/index.js"
-          # PaaS-specific invariants only apply where that block was built in.
-          if [ -f "${{ matrix.template }}/package.json" ]; then
-            node scripts/check-paas.js "${{ matrix.template }}/index.js"
-          fi
       - name: vpngate probe budget and 429 handling
         run: |
           set -euo pipefail
