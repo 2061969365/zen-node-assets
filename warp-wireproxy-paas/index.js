@@ -1074,7 +1074,16 @@ async function prepareAssets(refresh = false) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   fs.mkdirSync(ASSET_DIR, { recursive: true });
   // Dropping the list is how a forced check works; loadChecksums() refetches it.
-  if (refresh) checksums = null;
+  if (refresh) {
+    checksums = null;
+    // A forced reload is only meaningful if the release list could actually be
+    // read. Without it ensureAsset() has no expected hash, keeps the existing
+    // file and the reload would restart the old binary while reporting ok.
+    const sums = await loadChecksums(true);
+    if (!sums['zen-direct']) {
+      throw new Error('release checksums unavailable; cannot verify zen-direct');
+    }
+  }
 
   const before = snapshotAssets();
   ZEN_DIRECT_PATH = await ensureZenDirect(refresh);
@@ -1084,10 +1093,10 @@ async function prepareAssets(refresh = false) {
   return { changed: diffAssets(before, snapshotAssets()) };
 }
 
-async function startAll() {
+async function startAll(carriedAssetChanges = []) {
   if (bootstrapInFlight) return;
   bootstrapInFlight = true;
-  let assetChanges = [];
+  let assetChanges = Array.isArray(carriedAssetChanges) ? carriedAssetChanges : [];
   let stage = 'prepare';
   state.lastBootstrapAt = Date.now();
   state.phase = 'starting';
@@ -1097,7 +1106,7 @@ async function startAll() {
     // must not take a working node down, and replacing a binary under a running
     // process is safe because the process keeps its own inode.
     const prepared = await prepareAssets();
-    assetChanges = prepared.changed;
+    assetChanges = prepared.changed.length ? prepared.changed : carriedAssetChanges;
     state.lastBinaryCheck = new Date().toISOString();
     if (assetChanges.length) {
       state.lastBinaryUpdate = { at: new Date().toISOString(), changed: assetChanges };
@@ -1228,9 +1237,9 @@ async function stopAll() {
   if (!state.gateway) state.gatewayHealth = null;
 }
 
-async function restartAll() {
+async function restartAll(carriedAssetChanges) {
   await stopAll();
-  await startAll();
+  await startAll(carriedAssetChanges);
 }
 
 // Manual binary refresh. Drops the cached release list, restarts everything so
@@ -1251,9 +1260,16 @@ async function reloadBinaries() {
     rollbackKeep.clear();
     // Fetch before stopping anything: a failed download must not take the node
     // down, and restartAll() stops the gateway before startAll() runs.
-    await prepareAssets(true);
-    await restartAll();
-    log(`binary reload finished: phase=${state.phase}`);
+    const prepared = await prepareAssets(true);
+    // Hand the change list to startAll(): the files are already swapped by the
+    // time it runs its own prepare, so without this the rollback stage would
+    // see nothing changed and leave an unhealthy new binary in place.
+    await restartAll(prepared.changed);
+    log(`binary reload finished: phase=${state.phase} changed=${prepared.changed.join(',') || 'none'}`);
+  } catch (e) {
+    state.lastError = `binary reload failed: ${e.message}`;
+    log(`binary reload failed: ${e.message}`);
+    throw e;
   } finally {
     reloadInFlight = false;
   }
@@ -1569,7 +1585,8 @@ async function handleControl(req, res, u) {
       return json(res, 200, { lines: ring.slice(-tail) });
     }
     if (req.method === 'POST' && p === '/start') {
-      if (maintenanceInFlight || bootstrapInFlight || state.phase === 'running' || state.phase === 'starting') {
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight
+        || state.phase === 'running' || state.phase === 'starting') {
         return json(res, 409, { error: 'already running' });
       }
       maintenanceInFlight = true;
@@ -1579,7 +1596,11 @@ async function handleControl(req, res, u) {
       return json(res, 202, { ok: true });
     }
     if (req.method === 'POST' && p === '/stop') {
-      if (maintenanceInFlight || bootstrapInFlight) return json(res, 409, { error: 'busy' });
+      // A stop that lands during a reload or rotate would answer 202 and then
+      // be undone by the restart those operations perform.
+      if (maintenanceInFlight || bootstrapInFlight || reloadInFlight || state.rotateInFlight) {
+        return json(res, 409, { error: 'busy' });
+      }
       maintenanceInFlight = true;
       stopAll()
         .catch((e) => log('stop error:', e.message))
