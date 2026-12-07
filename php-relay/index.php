@@ -1734,7 +1734,8 @@ function write_quota_state(array $state): void
 {
     @file_put_contents(
         state_dir() . '/quota.json',
-        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
+        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
+        LOCK_EX
     );
 }
 
@@ -1838,18 +1839,34 @@ function quota_check(bool $rotateOn429 = true, int $tries = 2): array
 /** Record what a served request saw, so /status reflects reality between probes. */
 function note_quota(int $status): void
 {
-    $s = read_quota_state();
-    $s['lastAt'] = time();
-    $s['lastStatus'] = $status;
-    if ($status === 429) {
-        $s['state'] = 'limited';
-        $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
-    } elseif ($status > 0 && $status < 400) {
-        $s['state'] = 'ok';
-        $s['consecutiveLimited'] = 0;
-        $s['lastOkAt'] = time();
+    // Same lock as the probe: without it a served request and a running probe
+    // overwrite each other's view, and the last writer wins at random.
+    $lock = @fopen(state_dir() . '/quota.lock', 'c');
+    if ($lock === false) {
+        return;
     }
-    write_quota_state($s);
+    if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        // A probe is in flight and will write a fresher result than this request.
+        fclose($lock);
+        return;
+    }
+    try {
+        $s = read_quota_state();
+        $s['lastAt'] = time();
+        $s['lastStatus'] = $status;
+        if ($status === 429) {
+            $s['state'] = 'limited';
+            $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
+        } elseif ($status > 0 && $status < 400) {
+            $s['state'] = 'ok';
+            $s['consecutiveLimited'] = 0;
+            $s['lastOkAt'] = time();
+        }
+        write_quota_state($s);
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
 }
 
 /**
@@ -1866,7 +1883,14 @@ function quota_heartbeat(): void
         return;
     }
     $s = read_quota_state();
-    if (!empty($s['lastAt']) && (time() - (int) $s['lastAt']) < max(60, $interval)) {
+    // A probe killed by the worker timeout leaves "probing" behind. Retry it
+    // after 120 s instead of waiting the whole interval, or the state would look
+    // stuck forever on a node that gets no other traffic.
+    $staleProbe = ($s['state'] ?? '') === 'probing'
+        && (time() - (int) ($s['lastAt'] ?? 0)) > 120;
+    if (!$staleProbe
+        && !empty($s['lastAt'])
+        && (time() - (int) $s['lastAt']) < max(60, $interval)) {
         return;
     }
     // Do not take quota.lock here: quota_check() owns it. Holding it across the

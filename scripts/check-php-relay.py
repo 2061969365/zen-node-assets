@@ -214,6 +214,10 @@ if 'start_warp' in src:
             ) if 'function quota_heartbeat' in src else False,
             'quota is reported': "'quota' => read_quota_state()" in src,
             'served requests update the quota view': 'note_quota' in src,
+            'quota writes are serialised': (
+                'quota.lock' in src.split('function note_quota')[1].split('\nfunction ')[0]
+            ) if 'function note_quota' in src else False,
+            'a killed probe is retried': 'staleProbe' in src,
             'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
