@@ -80,7 +80,7 @@ function expected_sha256(string $name): string
 {
     $pinned = [
         'usque' => 'a3ad4dce52cc33825fd8bfab520bb2a03f80891b69920819aa391d6a42c6bf10',
-        'zen-direct' => 'cf5e03e2ebe1393b3021db939cdb713f31c4a9c747903af676690b1deb22edec',
+        'zen-direct' => 'afc0385e1faca5814653b73205e67f5aaf246fd2478549c3b8a87d11c5e8ae8b',
     ];
     return setting(strtoupper(str_replace('-', '_', $name)) . '_SHA256', $pinned[$name] ?? '');
 }
