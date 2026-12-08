@@ -779,7 +779,10 @@ async function probeChatWithRecovery(context) {
   probeInFlight = true;
   // BOOT_PROBE_TRIES=0 disables the boot probe only; an explicit rotate/hourly
   // probe still gets one attempt instead of recording a false failure.
-  const tries = Math.max(1, BOOT_PROBE_TRIES);
+  // The hourly probe is a health sample, not a repair job: resetting sessions
+  // and rotating egress every hour is worse than reporting the 429 as-is.
+  const periodic = context === 'periodic';
+  const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
   try {
     let sessionResets = 0;
     let rotations = 0;
@@ -809,7 +812,7 @@ async function probeChatWithRecovery(context) {
       } else {
         log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
       }
-      if (attempt >= tries) break;
+      if (periodic || attempt >= tries) break;
       // A 429 is a per-session answer: clear the session first, and only walk
       // the egress pool once those resets are spent.
       if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
@@ -1289,6 +1292,7 @@ async function startAll(carriedAssetChanges = []) {
       let lastStatus = 0;
       let lastLatencyMs = 0;
       let lastBody = '';
+      let lastFake = false;
       for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
         bootAttempt = attempt;
         const startedAt = Date.now();
@@ -1303,6 +1307,7 @@ async function startAll(carriedAssetChanges = []) {
         lastLatencyMs = Date.now() - startedAt;
         lastStatus = r ? r.status : 0;
         lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
+        lastFake = lastStatus === 200 && !probeBodyLooksLikeCompletion(lastBody);
         if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
           bootOk = true;
           recordProbe('boot', 200, true, { attempt, latencyMs: lastLatencyMs });
@@ -1359,7 +1364,14 @@ async function startAll(carriedAssetChanges = []) {
       }
       if (!bootOk) {
         recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
-        throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+        if (!lastFake) {
+          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+        }
+        // A 200 without a completion is reported in /status.probe, but it is not
+        // proof that the data plane is down: some gateways answer the probe with
+        // an error envelope while real requests still work. Start, and let the
+        // probe stay red instead of keeping the node offline.
+        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
       }
     }
     state.phase = 'running';
