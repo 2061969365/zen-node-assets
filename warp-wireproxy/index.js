@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy
- * Version:  2026.12.10.1-o2a
+ * Version:  2026.12.10.2-o2a
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -52,7 +52,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.12.10.1-o2a';
+const VERSION = '2026.12.10.2-o2a';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
 
 // ---- config file ---------------------------------------------------------
@@ -1422,6 +1422,12 @@ const OPCODE2API_SHA256 = String(
 const OPCODE2API_SIZE = Number(env.OPENCODE2API_SIZE || 13918392);
 // Production override: a raw binary mirror URL plus OPENCODE2API_SHA256.
 const OPCODE2API_URL = String(env.OPENCODE2API_URL || '').trim();
+// vpngate experiment: the default anonymous source returns
+// `429 Free usage limit reached`; https://opencode.ai/zen still accepts the
+// anonymous `Bearer public` lane. Keep it configurable for later upstreams.
+const OPCODE2API_ANON_UPSTREAM = String(
+  env.OPENCODE2API_ANON_UPSTREAM || 'https://opencode.ai/zen',
+).trim();
 const OPCODE2API_TAR_MEMBER = 'opencode2api_v1.5.2_linux_amd64/opencode2api';
 
 const OPCODE2API_BIN = path.join(ASSET_DIR, OPCODE2API_NAME);
@@ -1454,6 +1460,9 @@ async function ensureLocalKey() {
 // The gateway config is generated on every start so the C-plan invariants can
 // never drift: anonymous only, builtin WARP, no direct fallback, no WebUI.
 function buildGatewayConfig(localKey) {
+  if (!/^https?:\/\//.test(OPCODE2API_ANON_UPSTREAM)) {
+    throw new Error('OPENCODE2API_ANON_UPSTREAM must be an http(s) URL');
+  }
   return {
     listen: `127.0.0.1:${ZEN_PORT}`,
     server_keys: [localKey],
@@ -1473,7 +1482,7 @@ function buildGatewayConfig(localKey) {
     upstream: {
       zen: 'https://opencode.ai/zen',
       go: 'https://opencode.ai/zen/go',
-      anonymous: 'https://opencode.ai/inference',
+      anonymous: OPCODE2API_ANON_UPSTREAM,
       prompt_environment: {},
     },
     retry: {

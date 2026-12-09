@@ -35,6 +35,7 @@ The generated `$LOG_DIR/opencode2api.json` always has:
   "go_keys": [],
   "warp": {"enabled": true, "proxy_fallback": false, "pool_size": 4, "stack": "ipv6"},
   "proxies": ["direct"],
+  "upstream": {"anonymous": "https://opencode.ai/zen"},
   "models": {"free_only": true},
   "retry": {"max_attempts": 3},
   "performance": {"max_anonymous_exits": 8, "free_tier_block_seconds": 60},
@@ -60,6 +61,10 @@ Production overrides:
 - `OPENCODE2API_SHA256` — expected raw sha256 (default pinned above).
 - `OPENCODE2API_TARBALL_URL` / `OPENCODE2API_TAR_SHA256` — alternate tarball.
 - `OPENCODE2API_SIZE` — expected raw size when a mirror differs.
+- `OPENCODE2API_ANON_UPSTREAM` — anonymous upstream URL (default
+  `https://opencode.ai/zen`). The old `https://opencode.ai/inference` default can
+  return `429 Free usage limit reached` for the same exit; the zen URL still
+  accepts `Bearer public` with `anonymous: true` and no keys.
 
 ## CI
 

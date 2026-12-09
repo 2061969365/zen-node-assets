@@ -16,6 +16,8 @@ const checks = [
   ['opencode2api binary name', /opencode2api/.test(src)],
   ['spawns -config', /'-config'/.test(src)],
   ['anonymous enabled', /anonymous:\s*true/.test(src)],
+  ['anonymous upstream override', /const OPCODE2API_ANON_UPSTREAM = String\(/.test(src) && /env\.OPENCODE2API_ANON_UPSTREAM/.test(src)],
+  ['anonymous upstream default zen', /env\.OPENCODE2API_ANON_UPSTREAM \|\| 'https:\/\/opencode\.ai\/zen'/.test(src)],
   ['zen_keys empty', /zen_keys:\s*\[\]/.test(src)],
   ['go_keys empty', /go_keys:\s*\[\]/.test(src)],
   ['local server key', /server_keys:\s*\[localKey\]/.test(src)],

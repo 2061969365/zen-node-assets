@@ -208,6 +208,7 @@ jq -e '
   and .warp.stack == "ipv6"
   and .proxies == ["direct"]
   and .models.free_only == true
+  and .upstream.anonymous == "https://opencode.ai/zen"
   and .retry.max_attempts == 3
   and .performance.max_anonymous_exits == 8
   and .performance.free_tier_block_seconds == 60

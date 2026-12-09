@@ -76,6 +76,7 @@ const api = fn(...names.map((n) => sandbox[n]));
 
   const cfg = api.buildGatewayConfig(key);
   assert.strictEqual(cfg.anonymous, true);
+  assert.strictEqual(cfg.upstream.anonymous, 'https://opencode.ai/zen');
   assert.deepStrictEqual(cfg.zen_keys, []);
   assert.deepStrictEqual(cfg.go_keys, []);
   assert.deepStrictEqual(cfg.server_keys, [key]);
