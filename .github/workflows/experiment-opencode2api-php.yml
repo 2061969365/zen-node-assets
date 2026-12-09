@@ -76,6 +76,8 @@ jobs:
 
           curl -sS --max-time 180 -o evidence/health.json "$BASE/health" || true
           cat evidence/health.json | jq . || true
+          curl -sS --max-time 120 -o evidence/status.json "$BASE/status" || true
+          cat evidence/status.json | jq '.gateway, .egress, .probe' || true
 
           models_code="$(curl -sS --max-time 120 -o evidence/models.json -w '%{http_code}' "$BASE/v1/models" || true)"
           echo "models_http=$models_code" | tee evidence/models.code
