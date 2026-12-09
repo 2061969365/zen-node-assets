@@ -49,6 +49,7 @@ const reset = grab('resetGatewaySession');
 check('recover429 exists', !!recover);
 if (recover) {
   check('recover429 is a loop, not recursion', /while\s*\(/.test(recover));
+  check('recover429 leaves direct egress to bounded retries', /EGRESS_MODE !== 'auto'/.test(recover));
   check('recover429 clears sessions', /clearGatewaySessions\s*\(/.test(recover));
   check('recover429 rotates egress', /rotateEgress\s*\(/.test(recover));
   check('recover429 restarts gateway itself', /startGateway\s*\(/.test(recover));

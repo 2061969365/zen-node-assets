@@ -808,6 +808,12 @@ async function probeOnce() {
 // Non-429 failures keep a small bounded retry on the same egress; they never
 // consume the infinite 429 budget.
 async function recover429(context) {
+  if (EGRESS_MODE !== 'auto') {
+    // A direct node has no exit to rotate; looping would only restart the same
+    // gateway forever. Keep direct-mode probes on their bounded retry path.
+    log(`recover429 (${context}): direct egress has nothing to rotate; not looping`);
+    return false;
+  }
   let cycle = 0;
   let cycleFails = 0;
   while (true) {
