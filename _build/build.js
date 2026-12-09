@@ -10,11 +10,16 @@ const update = fs.readFileSync(path.join(__dirname, 'update.block.js'), 'utf8');
 // relay, tunnel, lite, paas and cpu variants are archived under _build/legacy/;
 // restore their targets here if they are ever needed again.
 const targets = [
-  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.09.1' },
+  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.10.1-o2a' },
   { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js'], version: '2026.12.09.1' },
 ];
 
+// Build a single target by name: `node _build/build.js vpngate`. This branch
+// only rebuilds vpngate; the untargeted warp entry keeps its shipped file.
+const only = process.argv[2] || '';
+
 for (const t of targets) {
+  if (only && t.template !== only) continue;
   const block = fs.readFileSync(path.join(__dirname, t.block), 'utf8');
   const pre = (t.pre || [])
     .map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8'))

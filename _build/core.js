@@ -150,13 +150,9 @@ const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC ||
 // is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
 // cold gateway or a transient blip -- retry the same egress instead of burning
 // a fresh WARP account on every attempt.
-const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
+const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 1));
 const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
-// How many times a 429 may be answered with a fresh gateway session before the
-// egress is rotated. 429 is a per-session free-quota answer, so rotating first
-// burned a 30-60s pool walk for a condition that a new session clears.
-const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
 // Periodic real-completion probe. 3600 = hourly; 0 disables it.
 const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
@@ -174,6 +170,10 @@ let SINGBOX_PATH = env.SINGBOX_PATH ? path.resolve(env.SINGBOX_PATH) : path.join
 const LOG_MAX_MB = Number(env.LOG_MAX_MB || 10);
 const LOG_KEEP = Number(env.LOG_KEEP || 3);
 const BOOT_ID = crypto.randomUUID();
+
+// Templates that front a keyed local gateway (opencode2api) set this to
+// `Bearer <local key>`; the data plane then forwards with that key injected.
+let DATA_PLANE_AUTH = '';
 
 // 固定默认管理口令，重启不变；多节点部署用 NODE_TOKEN 环境变量按节点覆盖。
 const DEFAULT_NODE_TOKEN = '3f9a7c1e5b2d8460a1c9e7f3b5d28064e6a4c2f8d1b7e93a';
@@ -529,7 +529,7 @@ function restoreAssetBackup(name) {
 
 async function binariesState() {
   const out = {};
-  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf']) {
+  for (const name of ['zen-direct', 'sing-box', 'wireproxy', 'wgcf', 'opencode2api']) {
     const p = path.join(ASSET_DIR, name);
     try {
       if (!fs.existsSync(p)) continue;
@@ -716,7 +716,7 @@ function httpPostJson(port, pathname, body, timeoutMs = 60000) {
       headers: {
         'content-type': 'application/json',
         'content-length': data.length,
-        authorization: 'Bearer public',
+        authorization: DATA_PLANE_AUTH || 'Bearer public',
         'user-agent': `zen-node/${VERSION}`,
       },
       timeout: timeoutMs,
@@ -784,7 +784,6 @@ async function probeChatWithRecovery(context) {
   const periodic = context === 'periodic';
   const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
   try {
-    let sessionResets = 0;
     let rotations = 0;
     let attempt = 0;
     let lastStatus = 0;
@@ -813,18 +812,6 @@ async function probeChatWithRecovery(context) {
         log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
       }
       if (periodic || attempt >= tries) break;
-      // A 429 is a per-session answer: clear the session first, and only walk
-      // the egress pool once those resets are spent.
-      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-        sessionResets++;
-        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-        try {
-          await resetGatewaySession();
-        } catch (e) {
-          log('probe session reset failed:', (e && e.message) || String(e));
-        }
-        continue;
-      }
       // A direct-fallback node has no egress to rotate; restarting the gateway
       // with proxy=true here would point it at a dead port.
       if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
@@ -992,6 +979,8 @@ const state = {
   gatewayHealth: null,
   egress: { type: TEMPLATE, state: 'stopped', lastCheck: '', ip: '' },
   runId: '',
+  gatewayRunId: '',
+  gatewayVersion: '',
   egressIp: '',
   up429: 0,
   up429Base: 0,
@@ -1108,44 +1097,6 @@ async function verifyEgress(timeoutMs = 30000) {
   return false;
 }
 
-// Drop the stored gateway session so the next request registers a new one.
-// opencode.ai's free quota is attached to the session, not the exit IP, which is
-// why a 429 survived a full node rotation.
-async function resetGatewaySession() {
-  const p = path.join(LOG_DIR, 'shim_sessions.json');
-  let count = 0;
-  try {
-    const raw = await fsp.readFile(p, 'utf8');
-    const data = JSON.parse(raw);
-    if (data && typeof data === 'object') {
-      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
-      count = ids.length;
-      if (ids.length) {
-        // Keep a record: a reused poisoned session must be diagnosable later.
-        try {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
-          );
-        } catch {}
-      }
-    }
-  } catch {}
-  await fsp.writeFile(p, '{}');
-  // The gateway keeps the session in memory, so restart it to force a re-register.
-  if (state.gateway && !state.gateway.exited) {
-    try { await state.gateway.stop(); } catch {}
-    state.gateway = null;
-    await sleep(500);
-    // Never point the gateway at a proxy that is not serving: a direct-fallback
-    // node has stopped egress, so it must restart direct.
-    const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
-    startGateway(useProxy);
-  }
-  log(`gateway session reset (${count} dropped)`);
-  return count;
-}
-
 function startGateway(useProxy) {
   try { fs.chmodSync(ZEN_DIRECT_PATH, 0o755); } catch {}
   const gatewayRunId = crypto.randomUUID();
@@ -1153,7 +1104,6 @@ function startGateway(useProxy) {
     ...process.env,
     PORT: String(ZEN_PORT),
     LOG_FILE: path.join(LOG_DIR, 'gateway.log'),
-    SHIM_SESSION_FILE: path.join(LOG_DIR, 'shim_sessions.json'),
     DIRECT_DIAG: '1',
     DIRECT_DEBUG: '0',
     DIRECT_CONCURRENCY: '16',
@@ -1301,7 +1251,6 @@ async function startAll(carriedAssetChanges = []) {
       let bootOk = false;
       let bootFails = 0;
       let bootRotations = 0;
-      let sessionResets = 0;
       let bootAttempt = 0;
       let lastStatus = 0;
       let lastLatencyMs = 0;
@@ -1335,20 +1284,6 @@ async function startAll(carriedAssetChanges = []) {
           log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
         }
         if (attempt >= BOOT_PROBE_TRIES) break;
-        // A 429 is a per-session free-quota answer, so the first reaction must
-        // be a fresh session on the same exit -- not a 30-60s node rotation
-        // that lands on an equally exhausted node. Only rotate once the session
-        // retries are spent.
-        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-          sessionResets++;
-          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-          try {
-            await resetGatewaySession();
-          } catch (e) {
-            log('session reset failed:', (e && e.message) || String(e));
-          }
-          continue;
-        }
         const canRotate = lastStatus === 429
           && bootFails >= BOOT_PROBE_ROTATE_MIN
           && bootRotations < BOOT_PROBE_MAX_ROTATE;
@@ -1378,14 +1313,11 @@ async function startAll(carriedAssetChanges = []) {
       }
       if (!bootOk) {
         recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
-        if (!lastFake) {
-          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
-        }
-        // A 200 without a completion is reported in /status.probe, but it is not
-        // proof that the data plane is down: some gateways answer the probe with
-        // an error envelope while real requests still work. Start, and let the
-        // probe stay red instead of keeping the node offline.
-        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
+        // A failed boot probe is not proof the node is down: upstream 429 or an
+        // error envelope is reported in /status.probe and surfaced to clients,
+        // while the data plane stays reachable. Keep the node running so the
+        // caller sees the real upstream status instead of a dead node.
+        log(`boot probe: no completion (status=${lastStatus}); starting anyway (probe.ok=false)`);
       }
     }
     state.phase = 'running';
@@ -1883,6 +1815,7 @@ function proxyToGateway(req, res, timeoutMs) {
     return;
   }
   const headers = { ...req.headers };
+  if (DATA_PLANE_AUTH) headers.authorization = DATA_PLANE_AUTH;
   for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']) {
     delete headers[h];
   }
@@ -1910,6 +1843,12 @@ function proxyToGateway(req, res, timeoutMs) {
     if (!res.writableEnded) p.destroy();
   });
   req.pipe(p);
+}
+
+// /health is the gateway's own health surface. Templates that front a gateway
+// with a different health document (opencode2api) override this.
+async function handleHealth(req, res) {
+  proxyToGateway(req, res, 5000);
 }
 
 function statusPage(req, res) {
@@ -1963,7 +1902,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (u.pathname === '/health') {
-    proxyToGateway(req, res, 5000);
+    handleHealth(req, res);
     return;
   }
   if (u.pathname === '/v1' || u.pathname.startsWith('/v1/')) {

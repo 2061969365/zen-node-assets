@@ -466,3 +466,258 @@ status = async function () {
   };
   return s;
 };
+
+// ---- opencode2api gateway ----------------------------------------------
+// The data plane is opencode2api v1.5.2 instead of zen-direct. It stays
+// anonymous (no Zen/Go keys) and sends free traffic through the existing
+// VPNGate sing-box mixed inbound; WARP is disabled. The VPNGate selector,
+// rotateEgress and verifyEgress above are unchanged and still own the egress.
+
+const OPENCODE2API_VERSION = '1.5.2';
+const OPENCODE2API_TAR_URL = env.OPENCODE2API_TAR_URL
+  || `https://github.com/jasonxu114514/opencode2api/releases/download/v${OPENCODE2API_VERSION}/opencode2api_v${OPENCODE2API_VERSION}_linux_amd64.tar.gz`;
+const OPENCODE2API_TAR_SHA = 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744';
+const OPENCODE2API_RAW_URL = String(env.OPENCODE2API_RAW_URL || '');
+const OPENCODE2API_SHA256 = String(env.OPENCODE2API_SHA256 || '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e').toLowerCase();
+const OPENCODE2API_SIZE = 13918392;
+const OPENCODE2API_PATH = path.join(ASSET_DIR, 'opencode2api');
+const OPENCODE2API_CONFIG = path.join(LOG_DIR, 'opencode2api.json');
+const OPENCODE2API_LOCAL_KEY = crypto.randomBytes(24).toString('base64url');
+// zen-direct (and the VPNGate selector that verifies each exit) uses the v1
+// /zen origin with the public anonymous credential. Point the keyless lane at
+// the same origin so opencode2api rides the lane the selector actually proved
+// works through each VPNGate node; /inference is the default but is often
+// IP-blocked on shared VPN exits. Override with OPENCODE2API_ANON_UPSTREAM.
+const OPENCODE2API_ANON_UPSTREAM = String(env.OPENCODE2API_ANON_UPSTREAM || 'https://opencode.ai/zen');
+DATA_PLANE_AUTH = `Bearer ${OPENCODE2API_LOCAL_KEY}`;
+
+async function ensureOpencode2api() {
+  fs.mkdirSync(ASSET_DIR, { recursive: true });
+  const verified = async (p) => {
+    try {
+      const st = fs.statSync(p);
+      if (st.size !== OPENCODE2API_SIZE) return false;
+      return (await sha256File(p)) === OPENCODE2API_SHA256;
+    } catch {
+      return false;
+    }
+  };
+  if (await verified(OPENCODE2API_PATH)) {
+    try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+    return OPENCODE2API_PATH;
+  }
+  const dlLog = path.join(LOG_DIR, 'opencode2api-download.log');
+  if (OPENCODE2API_RAW_URL) {
+    log(`downloading opencode2api ${OPENCODE2API_VERSION} raw (${OPENCODE2API_RAW_URL})`);
+    await downloadToFile(OPENCODE2API_RAW_URL, OPENCODE2API_PATH, OPENCODE2API_SHA256, true);
+  } else {
+    const tarPath = path.join(ASSET_DIR, `opencode2api_v${OPENCODE2API_VERSION}.tar.gz`);
+    log(`downloading opencode2api ${OPENCODE2API_VERSION} tarball`);
+    await downloadToFile(OPENCODE2API_TAR_URL, tarPath, null, false);
+    const got = await sha256File(tarPath);
+    if (got !== OPENCODE2API_TAR_SHA) {
+      throw new Error(`opencode2api tarball sha256 mismatch: got ${got} want ${OPENCODE2API_TAR_SHA}`);
+    }
+    const extract = path.join(ASSET_DIR, 'opencode2api-extract');
+    await fsp.rm(extract, { recursive: true, force: true });
+    await fsp.mkdir(extract, { recursive: true });
+    const code = await runCommand('tar', ['-xzf', tarPath, '-C', extract], {
+      logFile: dlLog,
+      timeoutMs: 120000,
+    });
+    if (code !== 0) throw new Error(`opencode2api tarball extract failed (exit ${code})`);
+    const rel = path.join(extract, `opencode2api_v${OPENCODE2API_VERSION}_linux_amd64`, 'opencode2api');
+    if (!fs.existsSync(rel)) throw new Error('opencode2api binary missing from tarball');
+    await fsp.copyFile(rel, OPENCODE2API_PATH);
+    try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+  }
+  if (!(await verified(OPENCODE2API_PATH))) {
+    throw new Error('opencode2api binary failed sha256/size verification');
+  }
+  log(`opencode2api ${OPENCODE2API_VERSION} ready ${OPENCODE2API_SIZE}B sha=${OPENCODE2API_SHA256.slice(0, 12)}`);
+  return OPENCODE2API_PATH;
+}
+
+function writeOpencode2apiConfig(useProxy) {
+  const webPort = distinctPort(Number(env.OPENCODE2API_WEB_PORT || 0) || (ZEN_PORT + 1), [PORT, ZEN_PORT, EGRESS_PORT]);
+  const cfg = {
+    listen: `127.0.0.1:${ZEN_PORT}`,
+    server_keys: [OPENCODE2API_LOCAL_KEY],
+    zen_keys: [],
+    go_keys: [],
+    anonymous: true,
+    keys_direct: false,
+    warp: { enabled: false, proxy_fallback: false, pool_size: 2, stack: 'ipv6', source_ipv6: '' },
+    proxies: useProxy ? [`http://127.0.0.1:${EGRESS_PORT}`] : ['direct'],
+    proxyfile: '',
+    upstream: {
+      zen: 'https://opencode.ai/zen',
+      go: 'https://opencode.ai/zen/go',
+      anonymous: OPENCODE2API_ANON_UPSTREAM,
+      prompt_environment: {},
+    },
+    retry: {
+      max_attempts: 3,
+      timeout_seconds: 300,
+      stream_resume_enabled: false,
+      stream_resume_max_attempts: 1,
+      stream_resume_timeout: 60,
+    },
+    models: {
+      refresh_seconds: 300,
+      protocols: {},
+      aliases: {},
+      strip_free_suffix: false,
+      free_only: true,
+      active_probes: false,
+    },
+    performance: {
+      max_idle_conns: 2048,
+      max_idle_conns_per_host: 256,
+      max_conns_per_host: 0,
+      idle_conn_timeout_seconds: 120,
+      connect_timeout_seconds: 5,
+      failure_cooldown_seconds: 15,
+      attempt_timeout_seconds: 0,
+      first_event_timeout_seconds: 0,
+      max_anonymous_exits: 8,
+      free_tier_block_seconds: 60,
+    },
+    logging: {
+      level: 'info',
+      ring_size: 2000,
+      file_path: path.join(LOG_DIR, 'opencode2api.log'),
+      dump_request_bodies: false,
+    },
+    webui: {
+      enabled: false,
+      listen: `127.0.0.1:${webPort}`,
+      username: 'admin',
+      password: '',
+      session_ttl_minutes: 60,
+    },
+    prefer: 'zen',
+    reasoning: { effort: 'high', effort_by_model: {} },
+    rotation: {
+      sota: { alias: 'sota', order: ['deepseek-v4.1-flash', 'glm-5.3', 'grok-4.6', 'kimi-k3', 'qwen3.8-max'] },
+      sweet: { alias: 'sweet', order: [] },
+      first_output_seconds: 30,
+    },
+  };
+  fs.writeFileSync(OPENCODE2API_CONFIG, JSON.stringify(cfg, null, 2));
+  return cfg;
+}
+
+// The bootstrap still fetches zen-direct (the VPNGate selector uses it as its
+// per-candidate probe gateway) and sing-box; add the opencode2api binary.
+const _o2aPrepareAssets = prepareAssets;
+prepareAssets = async function (refresh = false) {
+  const r = await _o2aPrepareAssets(refresh);
+  await ensureOpencode2api();
+  return r;
+};
+
+function startGateway(useProxy) {
+  writeOpencode2apiConfig(!!useProxy);
+  try { fs.chmodSync(OPENCODE2API_PATH, 0o755); } catch {}
+  const gatewayRunId = crypto.randomUUID();
+  state.gatewayRunId = gatewayRunId;
+  const gatewayEnv = { ...process.env, NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
+  for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'https_proxy', 'http_proxy', 'all_proxy']) {
+    delete gatewayEnv[k];
+  }
+  state.gateway = new Child('opencode2api', OPENCODE2API_PATH, ['-config', OPENCODE2API_CONFIG], {
+    logFile: path.join(LOG_DIR, 'opencode2api.stdio.log'),
+    cwd: LOG_DIR,
+    env: gatewayEnv,
+  });
+  state.gateway.start();
+  state.startedAtGateway = Date.now();
+  log(`opencode2api gateway start listen=127.0.0.1:${ZEN_PORT} proxy=${useProxy ? `http://127.0.0.1:${EGRESS_PORT}` : 'direct'} warp=off`);
+}
+
+// opencode2api has /healthz, not /health; normalize it into the shape the core
+// bootstrap expects (run_id/egress_ip/stats) and record its version.
+async function waitGatewayHealth(timeoutMs = 300000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+      last = r;
+      if (r.status === 200 && r.json) {
+        state.gatewayVersion = String(r.json.version || state.gatewayVersion || '');
+        return {
+          run_id: state.gatewayRunId || state.runId || '',
+          egress_ip: state.egress.ip || '',
+          version: state.gatewayVersion,
+          ready: r.json.ready !== false,
+          raw: r.json,
+          stats: { up429: 0 },
+        };
+      }
+    } catch {}
+    await sleep(1000);
+  }
+  if (last) log(`opencode2api /healthz not ready: http=${last.status} body=${String(last.body || '').slice(0, 160)}`);
+  return null;
+}
+
+// /health is synthesized: VPNGate owns the exit, so egress_ip comes from
+// verifyEgress(), and opencode2api supplies the gateway version and readiness.
+async function handleHealth(req, res) {
+  let gateway = null;
+  try {
+    const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+    if (r.status === 200 && r.json) gateway = r.json;
+  } catch {}
+  if (gateway && gateway.version) state.gatewayVersion = String(gateway.version);
+  const running = state.phase === 'running';
+  const keys = (gateway && gateway.keys) || {};
+  json(res, running ? 200 : 503, {
+    ok: running,
+    status: state.phase,
+    ready: running && !!(gateway && gateway.ready !== false),
+    run_id: state.runId || state.gatewayRunId || '',
+    egress_ip: state.egress.ip || null,
+    egress_ip6: state.egress.ip6 || null,
+    gateway: {
+      name: 'opencode2api',
+      version: state.gatewayVersion || '',
+      ready: !!(gateway && gateway.ready),
+      warp: false,
+      anonymous: !!keys.anonymous,
+      zen_keys: Number(keys.zen || 0),
+      go_keys: Number(keys.go || 0),
+      models: (gateway && gateway.models) || null,
+    },
+    probe: state.lastProbe || null,
+    templateType: TEMPLATE,
+    version: VERSION,
+    uptime_sec: Math.round((Date.now() - state.startedAt) / 1000),
+    stats: { up429: Number(state.up429 || 0) },
+  });
+}
+
+const _o2aStatus = status;
+status = async function () {
+  const s = await _o2aStatus();
+  let gateway = null;
+  try {
+    const r = await httpGetJson(ZEN_PORT, '/healthz', 3000);
+    if (r.status === 200 && r.json) gateway = r.json;
+  } catch {}
+  s.opencode2api = gateway
+    ? {
+      version: gateway.version || '',
+      ready: !!gateway.ready,
+      anonymous: !!(gateway.keys && gateway.keys.anonymous),
+      warp: gateway.warp || null,
+      models: gateway.models || null,
+      proxies: gateway.proxies || null,
+    }
+    : null;
+  s.egress_ip = state.egress.ip || null;
+  s.egress_ip6 = state.egress.ip6 || null;
+  return s;
+};
