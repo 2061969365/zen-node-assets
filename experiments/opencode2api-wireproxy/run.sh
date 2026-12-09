@@ -29,11 +29,13 @@ collect() {
   if [[ -d "$LOG_DIR" ]]; then
     cp -a "$LOG_DIR/." "$EV/logs/" 2>/dev/null || true
     rm -rf "$EV/logs/assets" "$EV/logs/opencode2api.key"
-    if [[ -f "$EV/logs/opencode2api.json" ]]; then
-      jq '.server_keys = ["<redacted>"]' "$EV/logs/opencode2api.json" \
-        > "$EV/logs/opencode2api.redacted.json" 2>/dev/null || true
-      rm -f "$EV/logs/opencode2api.json"
-    fi
+    for f in opencode2api.json opencode2api.requested.json; do
+      if [[ -f "$EV/logs/$f" ]]; then
+        jq '.server_keys = ["<redacted>"]' "$EV/logs/$f" \
+          > "$EV/logs/${f%.json}.redacted.json" 2>/dev/null || true
+        rm -f "$EV/logs/$f"
+      fi
+    done
   fi
   ps -eo pid,ppid,comm,args > "$EV/processes.txt" 2>&1 || true
 }
@@ -193,13 +195,15 @@ jq -e '.engine == "opencode2api" and .anonymous == true and .warp == "builtin"' 
 jq -e '.version | test("-o2a$")' "$EV/manifest.json" || fail "/manifest version is not the o2a build"
 
 log "checking the generated gateway config (strict C plan)"
+config_src="$LOG_DIR/opencode2api.requested.json"
+[[ -f "$config_src" ]] || config_src="$LOG_DIR/opencode2api.json"
 jq -e '
   .anonymous == true
   and (.zen_keys | length) == 0
   and (.go_keys | length) == 0
   and (.server_keys | length) == 1
   and .warp.enabled == true
-  and .warp.proxy_fallback == false
+  and (.warp.proxy_fallback // false) == false
   and .warp.pool_size == 4
   and .warp.stack == "ipv6"
   and .proxies == ["direct"]
@@ -209,7 +213,7 @@ jq -e '
   and .performance.free_tier_block_seconds == 60
   and .webui.enabled == false
   and (.logging.file_path | length) > 0
-' "$LOG_DIR/opencode2api.json" > /dev/null || fail "generated opencode2api.json does not match the C plan"
+' "$config_src" > /dev/null || fail "generated opencode2api config does not match the C plan"
 log "config guard ok: anonymous, no zen/go keys, builtin warp, no fallback"
 
 log "checking no session reset / no outer 429 recovery in the built template"

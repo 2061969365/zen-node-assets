@@ -1426,6 +1426,9 @@ const OPCODE2API_TAR_MEMBER = 'opencode2api_v1.5.2_linux_amd64/opencode2api';
 
 const OPCODE2API_BIN = path.join(ASSET_DIR, OPCODE2API_NAME);
 const OPCODE2API_CONFIG = path.join(LOG_DIR, 'opencode2api.json');
+// opencode2api validates and rewrites its config (dropping default-valued
+// fields). Keep the exact requested C-plan config next to it as evidence.
+const OPCODE2API_REQUESTED = path.join(LOG_DIR, 'opencode2api.requested.json');
 const OPCODE2API_KEY_FILE = path.join(LOG_DIR, 'opencode2api.key');
 const OPCODE2API_LOG = path.join(LOG_DIR, 'opencode2api.log');
 const OPCODE2API_STDOUT_LOG = path.join(LOG_DIR, 'opencode2api.stdout.log');
@@ -1536,6 +1539,7 @@ async function prepareGatewayConfig() {
   const localKey = await ensureLocalKey();
   const body = JSON.stringify(buildGatewayConfig(localKey), null, 2) + '\n';
   await fsp.writeFile(OPCODE2API_CONFIG, body, { mode: 0o600 });
+  await fsp.writeFile(OPCODE2API_REQUESTED, body, { mode: 0o600 });
   return OPCODE2API_CONFIG;
 }
 

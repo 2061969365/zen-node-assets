@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         node: ["20", "24"]
     steps:
@@ -59,8 +60,10 @@ jobs:
             !.zen-o2a/assets/**
             !.zen-o2a/opencode2api.key
             !.zen-o2a/opencode2api.json
+            !.zen-o2a/opencode2api.requested.json
             experiments/opencode2api-wireproxy/evidence/**
             !experiments/opencode2api-wireproxy/evidence/logs/assets/**
             !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.key
             !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.json
+            !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.requested.json
           if-no-files-found: ignore
