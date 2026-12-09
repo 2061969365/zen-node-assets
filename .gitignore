@@ -10,3 +10,4 @@ wgcf
 sha256sums.txt
 probe_and_select_vpngate.py
 vpngate_to_singbox.py
+experiments/opencode2api-anon/logs/

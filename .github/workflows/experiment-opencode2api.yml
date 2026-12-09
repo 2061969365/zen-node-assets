@@ -1,0 +1,38 @@
+name: experiment-opencode2api
+
+on:
+  push:
+    branches: [experiment/opencode2api-anon]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  anon-warp:
+    name: anonymous + builtin-warp
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tool check
+        run: |
+          set -euo pipefail
+          jq --version
+          curl --version | head -n 1
+          tar --version | head -n 1
+
+      - name: run experiment
+        run: bash experiments/opencode2api-anon/run.sh
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-anon-evidence
+          include-hidden-files: true
+          path: |
+            experiments/opencode2api-anon/logs/**
+            experiments/opencode2api-anon/config.json
+          if-no-files-found: ignore

@@ -1,0 +1,79 @@
+{
+  "listen": "127.0.0.1:18099",
+  "server_keys": ["exp-local-key"],
+  "zen_keys": [],
+  "go_keys": [],
+  "anonymous": true,
+  "keys_direct": false,
+  "warp": {
+    "enabled": true,
+    "proxy_fallback": false,
+    "pool_size": 4,
+    "stack": "ipv6",
+    "source_ipv6": ""
+  },
+  "proxies": ["direct"],
+  "proxyfile": "",
+  "upstream": {
+    "zen": "https://opencode.ai/zen",
+    "go": "https://opencode.ai/zen/go",
+    "anonymous": "https://opencode.ai/inference",
+    "prompt_environment": {}
+  },
+  "retry": {
+    "max_attempts": 3,
+    "timeout_seconds": 300,
+    "stream_resume_enabled": false,
+    "stream_resume_max_attempts": 1,
+    "stream_resume_timeout": 60
+  },
+  "models": {
+    "refresh_seconds": 300,
+    "protocols": {},
+    "aliases": {},
+    "strip_free_suffix": false,
+    "free_only": true,
+    "active_probes": false
+  },
+  "performance": {
+    "max_idle_conns": 2048,
+    "max_idle_conns_per_host": 256,
+    "max_conns_per_host": 0,
+    "idle_conn_timeout_seconds": 120,
+    "connect_timeout_seconds": 5,
+    "failure_cooldown_seconds": 15,
+    "attempt_timeout_seconds": 0,
+    "first_event_timeout_seconds": 0,
+    "max_anonymous_exits": 8,
+    "free_tier_block_seconds": 60
+  },
+  "logging": {
+    "level": "debug",
+    "ring_size": 4000,
+    "file_path": "",
+    "dump_request_bodies": false
+  },
+  "webui": {
+    "enabled": false,
+    "listen": "127.0.0.1:18098",
+    "username": "admin",
+    "password": "exp-local-webui-not-used",
+    "session_ttl_minutes": 60
+  },
+  "prefer": "go",
+  "reasoning": {
+    "effort": "high",
+    "effort_by_model": {}
+  },
+  "rotation": {
+    "sota": {
+      "alias": "sota",
+      "order": ["deepseek-v4.1-flash", "glm-5.3", "grok-4.6", "kimi-k3", "qwen3.8-max"]
+    },
+    "sweet": {
+      "alias": "sweet",
+      "order": []
+    },
+    "first_output_seconds": 30
+  }
+}
