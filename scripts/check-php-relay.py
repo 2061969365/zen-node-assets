@@ -185,7 +185,7 @@ if 'start_warp' in src:
         'a replaced file restarts the old process': 'newer than the running boot' in src,
         'update check is throttled': 'UPDATE_CHECK_SEC' in src,
         'binaries are reported': 'binaries_state' in src,
-        'reload forces the check': "$path === '/reload'" in src and 'boot(true)' in src,
+        'reload forces the check': "$path === '/reload'" in src and 'boot_worker_spawn(true)' in src,
         'no direct fallback': 'ALLOW_DIRECT_FALLBACK' not in src,
     })
     if "'usque'" in src or '"usque"' in src or 'usque' in src.split('function start_warp')[1][:2000]:
@@ -244,6 +244,13 @@ if 'opencode2api' in src:
         'v1 injects the local key': "'Authorization: Bearer ' . local_key()" in src,
         'management keeps NODE_TOKEN auth': 'mgmt_authorized' in src,
         'proxy env is cleared for the gateway': 'HTTPS_PROXY= HTTP_PROXY= ALL_PROXY=' in src,
+        # A boot that runs inside an FPM worker can outlive the pool's
+        # request_terminate_timeout (Pxxl kills the child with SIGKILL after
+        # ~120 s), leaving half-started processes behind. The boot must run in
+        # a detached CLI worker, and its lock must not block other requests.
+        'boot worker entrypoint': "'--boot-worker'" in src and 'PHP_SAPI' in src,
+        'boot worker is spawned detached': 'command -v php' in src and 'boot-worker' in src,
+        'boot lock is non-blocking': src.count('LOCK_EX | LOCK_NB') >= 3,
     })
 
 bad = 0

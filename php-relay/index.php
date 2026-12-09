@@ -1379,9 +1379,9 @@ function boot(bool $forceUpdate = false): array
     if ($lock === false) {
         return ['ok' => false, 'stage' => 'lock', 'reason' => "cannot write to {$dir}"];
     }
-    if (!flock($lock, LOCK_EX)) {
+    if (!flock($lock, LOCK_EX | LOCK_NB)) {
         fclose($lock);
-        return ['ok' => false, 'stage' => 'lock', 'reason' => 'could not take lock'];
+        return ['ok' => false, 'stage' => 'lock', 'reason' => 'boot already in progress'];
     }
 
     try {
@@ -1447,6 +1447,15 @@ function boot(bool $forceUpdate = false): array
         flock($lock, LOCK_UN);
         fclose($lock);
     }
+}
+
+// Detached boot worker: `php index.php --boot-worker [--force]`.
+// Runs outside FPM so request_terminate_timeout cannot SIGKILL it mid-boot.
+if (PHP_SAPI === 'cli' && isset($argv) && in_array('--boot-worker', $argv, true)) {
+    @set_time_limit(0);
+    $b = boot(in_array('--force', $argv, true));
+    echo json_encode($b) . "\n";
+    exit($b['ok'] ? 0 : 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,7 +1544,29 @@ function tail_file(string $path, int $lines): array
     return array_slice($all, -max(1, $lines));
 }
 
-/** Kick a boot after the response has been handed back, with a short debounce. */
+/** Run boot() in a detached CLI worker so the FPM child is never held open. */
+function boot_worker_spawn(bool $force = false): bool
+{
+    if (!(function_exists('exec') || function_exists('shell_exec'))) {
+        return false;
+    }
+    $script = __FILE__;
+    $php = '';
+    if (defined('PHP_BINARY') && PHP_BINARY !== '') {
+        $php = PHP_BINARY;
+    } else {
+        $out = [];
+        @exec('command -v php 2>/dev/null', $out);
+        $php = $out[0] ?? 'php';
+    }
+    $cmd = 'nohup ' . escapeshellarg($php) . ' ' . escapeshellarg($script)
+        . ' --boot-worker' . ($force ? ' --force' : '')
+        . ' >> ' . escapeshellarg(state_dir() . '/boot-worker.log') . ' 2>&1 &';
+    @exec($cmd);
+    return true;
+}
+
+/** Kick a boot in a detached worker after the response has been handed back. */
 function boot_async(): void
 {
     $dir = state_dir();
@@ -1547,7 +1578,10 @@ function boot_async(): void
     if (function_exists('fastcgi_finish_request')) {
         fastcgi_finish_request();
     }
-    boot();
+    if (!boot_worker_spawn()) {
+        // Fallback only when CLI spawn is unavailable (still debounced).
+        boot();
+    }
 }
 
 /** Stable id for this node, regenerated whenever the gateway starts. */
@@ -1728,12 +1762,16 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
         kill_pid_file($dir . '/warp.pid');
         @unlink($dir . '/boot.done');
         usleep(600000);
-        mgmt_json(200, ['ok' => true, 'boot' => boot()]);
+        @touch($dir . '/boot.attempt');
+        $spawned = boot_worker_spawn();
+        mgmt_json(200, ['ok' => true, 'boot' => 'worker:' . ($spawned ? 'spawned' : 'inline')]);
         return;
     }
 
     if ($method === 'POST' && $action === 'start') {
-        mgmt_json(200, ['ok' => true, 'boot' => boot()]);
+        @touch(state_dir() . '/boot.attempt');
+        $spawned = boot_worker_spawn();
+        mgmt_json(200, ['ok' => true, 'boot' => 'worker:' . ($spawned ? 'spawned' : 'inline')]);
         return;
     }
 
@@ -1895,11 +1933,11 @@ if ($path === '/reload') {
     @set_time_limit(0);
     @ignore_user_abort(true);
     $t0 = microtime(true);
-    $b = boot(true);
+    @touch(state_dir() . '/boot.attempt');
+    $spawned = boot_worker_spawn(true);
     echo json_encode([
-        'ok' => $b['ok'],
-        'changed' => $b['updated'] ?? [],
-        'boot' => $b,
+        'ok' => true,
+        'boot' => 'worker:' . ($spawned ? 'spawned' : 'inline'),
         'binaries' => binaries_state(),
         'update' => read_update_state(),
         'elapsedSec' => round(microtime(true) - $t0, 1),
@@ -2142,14 +2180,17 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     // is listening but has nowhere to send traffic, so a port check on the
     // gateway alone would serve errors forever and never repair the tunnel.
     if (!port_open($zenPort) || !port_open($warpPort)) {
-        $b = boot();
-        if (!$b['ok'] || !port_open($zenPort) || !port_open($warpPort)) {
+        boot_async();
+        $deadline = time() + 20;
+        while (time() < $deadline && !(port_open($zenPort) && port_open($warpPort))) {
+            sleep(1);
+        }
+        if (!port_open($zenPort) || !port_open($warpPort)) {
             http_response_code(503);
             header('content-type: application/json; charset=utf-8');
             echo json_encode([
                 'error' => 'node is not up',
-                'boot' => $b,
-                'hint' => 'GET /status, then GET /log',
+                'hint' => 'boot running in detached worker; GET /status, then GET /log',
             ], JSON_UNESCAPED_SLASHES);
             return;
         }
