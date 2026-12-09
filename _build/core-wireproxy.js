@@ -877,6 +877,12 @@ function proxyConnectTunnel(proxyPort, host, port, timeoutMs) {
       timeout: timeoutMs,
     });
     req.on('connect', (res, socket) => {
+      // The CONNECT socket can be reset while the caller is still wiring up the
+      // TLS request; an unhandled 'error' here kills the whole node. The request
+      // timeout still fails the check.
+      socket.on('error', () => {
+        try { socket.destroy(); } catch {}
+      });
       if (res.statusCode !== 200) {
         socket.destroy();
         reject(new Error(`CONNECT ${res.statusCode}`));
@@ -894,7 +900,15 @@ function proxyHttpsGet(proxyPort, targetUrl, timeoutMs) {
   return proxyConnectTunnel(proxyPort, new URL(targetUrl).hostname, 443, timeoutMs)
     .then((socket) => new Promise((resolve, reject) => {
       const u = new URL(targetUrl);
-      const req = https.request({
+      let req;
+      // Keep the tunnel socket's error path attached for its whole life: a RST
+      // after the response ended must not become an unhandled 'error'.
+      socket.on('error', (e) => {
+        if (req) {
+          try { req.destroy(e); } catch {}
+        }
+      });
+      req = https.request({
         host: u.hostname,
         port: 443,
         method: 'GET',
