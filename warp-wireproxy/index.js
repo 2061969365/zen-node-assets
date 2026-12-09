@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp-wireproxy
- * Version:  2026.12.10.2-o2a
+ * Version:  2026.12.10.3-o2a
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -52,7 +52,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp-wireproxy';
-const VERSION = '2026.12.10.2-o2a';
+const VERSION = '2026.12.10.3-o2a';
 const DEFAULT_NODE_ID = 'warp-wireproxy-1';
 
 // ---- config file ---------------------------------------------------------
@@ -144,8 +144,8 @@ let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
 let BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 3 : env.BOOT_PROBE_TRIES));
 const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
-// Periodic real-completion probe. 300 seconds by default; 0 disables it.
-let PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 300 : env.PROBE_CHAT_INTERVAL_SEC));
+// Periodic real-completion probe. 900 seconds by default; 0 disables it.
+let PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 900 : env.PROBE_CHAT_INTERVAL_SEC));
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 const LOG_DIR = path.resolve(env.LOG_DIR || '.zen');

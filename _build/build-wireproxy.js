@@ -11,7 +11,7 @@ const out = core
   .replace(/__TEMPLATE__/g, 'warp-wireproxy')
   .replace(/__NODE_ID__/g, 'warp-wireproxy-1')
   .replace(/__ALLOW_FALLBACK__/g, 'false')
-  .replace(/__VERSION__/g, '2026.12.10.2-o2a')
+  .replace(/__VERSION__/g, '2026.12.10.3-o2a')
   .replace('// __GATEWAY_BLOCK__', () => block)
   .replace('// __UPDATE_BLOCK__', () => update)
   .replace('// __TEMPLATE_BLOCK__', () => links)
