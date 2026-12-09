@@ -1551,13 +1551,22 @@ function boot_worker_spawn(bool $force = false): bool
         return false;
     }
     $script = __FILE__;
+    // Under FPM, PHP_BINARY is php-fpm: it cannot execute this file as a
+    // script, so the worker silently never starts. Probe CLI binaries first.
     $php = '';
-    if (defined('PHP_BINARY') && PHP_BINARY !== '') {
-        $php = PHP_BINARY;
-    } else {
+    if (defined('PHP_CLI_BINARY') && PHP_CLI_BINARY !== '') {
+        $php = PHP_CLI_BINARY;
+    }
+    if ($php === '' || strpos($php, 'php-fpm') !== false) {
         $out = [];
-        @exec('command -v php 2>/dev/null', $out);
-        $php = $out[0] ?? 'php';
+        @exec('command -v php 2>/dev/null || command -v php8.4 2>/dev/null || command -v php-cli 2>/dev/null', $out);
+        $php = $out[0] ?? '';
+    }
+    if ($php === '' && defined('PHP_BINARY') && PHP_BINARY !== '' && strpos(PHP_BINARY, 'php-fpm') === false) {
+        $php = PHP_BINARY;
+    }
+    if ($php === '') {
+        $php = 'php';
     }
     $cmd = 'nohup ' . escapeshellarg($php) . ' ' . escapeshellarg($script)
         . ' --boot-worker' . ($force ? ' --force' : '')

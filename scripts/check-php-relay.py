@@ -251,6 +251,10 @@ if 'opencode2api' in src:
         'boot worker entrypoint': "'--boot-worker'" in src and 'PHP_SAPI' in src,
         'boot worker is spawned detached': 'command -v php' in src and 'boot-worker' in src,
         'boot lock is non-blocking': src.count('LOCK_EX | LOCK_NB') >= 3,
+        # Under FPM, PHP_BINARY points at php-fpm, which cannot run this file
+        # as a script. Resolve the CLI binary by probing candidates; only use
+        # PHP_BINARY when it is not the FPM binary.
+        'boot spawn probes cli binary': 'php-fpm' in src and 'PHP_CLI_BINARY' in src,
     })
 
 bad = 0
