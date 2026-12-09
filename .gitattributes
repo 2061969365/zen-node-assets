@@ -6,3 +6,4 @@
 scripts/*       text eol=lf
 *.yml           text eol=lf
 *.js            text eol=lf
+experiments/**/*.sh text eol=lf

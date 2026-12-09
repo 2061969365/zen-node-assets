@@ -1,0 +1,69 @@
+name: experiment-opencode2api-wireproxy
+
+on:
+  push:
+    branches: [experiment/opencode2api-wireproxy]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: o2a-wireproxy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  o2a-wireproxy:
+    name: anonymous+builtin-warp-node${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        node: ["20", "24"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: tool check
+        run: |
+          set -euo pipefail
+          node --version
+          jq --version
+          curl --version | head -n 1
+          tar --version | head -n 1
+
+      - name: static checks
+        run: |
+          set -euo pipefail
+          node --check warp-wireproxy/index.js
+          node scripts/check-undefined.js warp-wireproxy/index.js
+          node scripts/check-session-reset.js warp-wireproxy/index.js
+          node scripts/check-opencode2api-wireproxy.js warp-wireproxy/index.js
+          node scripts/test-opencode2api-block.js
+
+      - name: run experiment
+        run: bash experiments/opencode2api-wireproxy/run.sh
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: o2a-wireproxy-node${{ matrix.node }}-evidence
+          include-hidden-files: true
+          path: |
+            .zen-o2a/**
+            !.zen-o2a/assets/**
+            !.zen-o2a/opencode2api.key
+            !.zen-o2a/opencode2api.json
+            !.zen-o2a/opencode2api.requested.json
+            experiments/opencode2api-wireproxy/evidence/**
+            !experiments/opencode2api-wireproxy/evidence/logs/assets/**
+            !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.key
+            !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.json
+            !experiments/opencode2api-wireproxy/evidence/logs/opencode2api.requested.json
+          if-no-files-found: ignore
