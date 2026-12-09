@@ -6,6 +6,29 @@ Three single-file deployment entries for a Node.js host with one random public `
 - `warp/index.js` — Cloudflare WARP (wgcf + sing-box `wireguard`) egress
 - `warp-wireproxy/index.js` — Cloudflare WARP (wgcf + `wireproxy`, lowest memory) egress
 
+## Experiment: opencode2api vpngate gateway (`experiment/opencode2api-vpngate`)
+
+This branch keeps the VPNGate + sing-box egress unchanged and replaces only the
+data plane: `zen-direct` is swapped for **opencode2api v1.5.2**.
+
+- anonymous, no `zen_keys`/`go_keys`; a randomly generated local `server_keys` entry only
+- `warp.enabled=false`; no builtin WARP, no `wgcf`/`wireproxy`
+- free traffic leaves through the VPNGate sing-box mixed inbound:
+  `proxies=["http://127.0.0.1:<EGRESS_PORT>"]`
+- `/v1` is forwarded with the local server key injected; probes use the same key
+- `/health` is synthesized: `run_id`, `egress_ip`/`egress_ip6` (from the VPNGate
+  egress check), opencode2api version, and the last probe
+- no session store: `resetGatewaySession` / `shim_sessions` / `BOOT_SESSION_RESETS`
+  are removed. A 429 or a dead egress rotates the VPNGate node and restarts
+  opencode2api; in-request retries belong to opencode2api `retry.max_attempts`
+- `rotate` reselects the VPNGate exit (sing-box) and restarts opencode2api
+- binary: upstream v1.5.2 tarball; tar sha256
+  `f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744`, raw
+  sha256 `148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e`
+  (13,918,392 B). Override with `OPENCODE2API_TAR_URL` / `OPENCODE2API_RAW_URL` /
+  `OPENCODE2API_SHA256`
+- CI: `.github/workflows/experiment-opencode2api-vpngate.yml`
+
 The cf, relay, tunnel, lite, paas and cpu variants are archived under `_build/legacy/` and `docs/legacy/`; they are not built or shipped.
 
 Each file is the only thing you put on the host. On first start it downloads its runtime assets from the public Release `v2026.11.27` into `./.zen/`, verifies SHA256, and starts the gateway.

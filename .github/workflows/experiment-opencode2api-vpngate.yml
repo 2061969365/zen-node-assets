@@ -1,0 +1,192 @@
+name: experiment-opencode2api-vpngate
+
+on:
+  push:
+    branches: [experiment/opencode2api-vpngate]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vpngate-gateway:
+    name: vpngate-egress + opencode2api (${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20", "24"]
+    env:
+      PORT: "8080"
+      NODE_TOKEN: experiment-token
+      PUBLIC_URL: http://127.0.0.1:8080
+      LOG_DIR: ${{ github.workspace }}/.zen-o2a
+      VPNGATE_MAX_CANDIDATES: "20"
+      VPNGATE_KEEP_NODES: "2"
+      VPNGATE_CONCURRENCY: "8"
+      VPNGATE_PHASE1_CONCURRENCY: "24"
+      BOOT_PROBE_TRIES: "2"
+      BOOT_PROBE_ROTATE_MIN: "1"
+      BOOT_PROBE_MAX_ROTATE: "1"
+      BOOT_PROBE_TIMEOUT_SEC: "30"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: tool check
+        run: |
+          set -euo pipefail
+          node --version
+          jq --version
+          curl --version | head -n 1
+          python3 --version
+          tar --version | head -n 1
+
+      - name: static checks
+        run: |
+          set -euo pipefail
+          node --check vpngate/index.js
+          node scripts/check-undefined.js vpngate/index.js
+          node scripts/check-session-reset.js vpngate/index.js
+
+      - name: start node
+        run: |
+          set -euo pipefail
+          node vpngate/index.js > /tmp/node-vpngate.log 2>&1 &
+          echo $! > /tmp/node-vpngate.pid
+          sleep 1
+          cat /tmp/node-vpngate.log || true
+
+      - name: wait /health 200
+        run: |
+          set -euo pipefail
+          code=""
+          for i in $(seq 1 900); do
+            code=$(curl -s -o /tmp/health.json -w '%{http_code}' --max-time 5 \
+              -H "Authorization: Bearer $NODE_TOKEN" \
+              "http://127.0.0.1:$PORT/health" || true)
+            if [ "$code" = "200" ]; then break; fi
+            sleep 2
+          done
+          echo "health_http=$code"
+          cat /tmp/health.json 2>/dev/null || true
+          echo
+          [ "$code" = "200" ] || { echo "::error::/health did not reach 200"; tail -n 120 /tmp/node-vpngate.log || true; exit 1; }
+          jq -e '.run_id and (.egress_ip != null)' /tmp/health.json
+
+      - name: control surface
+        run: |
+          set -euo pipefail
+          curl -fsS -H "Authorization: Bearer $NODE_TOKEN" \
+            "http://127.0.0.1:$PORT/_zen/node/v1/manifest" > /tmp/manifest.json
+          curl -fsS -H "Authorization: Bearer $NODE_TOKEN" \
+            "http://127.0.0.1:$PORT/_zen/node/v1/status" > /tmp/status.json
+          jq -e '.templateType == "vpngate"' /tmp/manifest.json
+          jq -e '.state == "running"' /tmp/status.json
+          jq -e '.version' /tmp/status.json
+          jq -e '.opencode2api.version' /tmp/status.json
+          cat /tmp/manifest.json; echo; cat /tmp/status.json; echo
+
+      - name: no keys and no builtin warp
+        run: |
+          set -euo pipefail
+          CFG="$LOG_DIR/opencode2api.json"
+          test -f "$CFG"
+          jq -e '.anonymous == true' "$CFG"
+          jq -e '(.zen_keys | length) == 0' "$CFG"
+          jq -e '(.go_keys | length) == 0' "$CFG"
+          jq -e '.warp.enabled == false' "$CFG"
+          jq -e '.models.free_only == true' "$CFG"
+          jq -e '.retry.max_attempts == 3' "$CFG"
+          jq -e '(.proxies[0] | startswith("http://127.0.0.1:"))' "$CFG"
+          echo "config guard ok: anonymous, no zen/go keys, warp disabled, vpngate proxy"
+
+      - name: egress is vpngate, not the runner
+        run: |
+          set -euo pipefail
+          egress_ip=$(jq -r '.egress_ip // empty' /tmp/health.json)
+          runner_ip=$(curl -fsS --max-time 20 https://api.ipify.org || true)
+          echo "egress_ip=$egress_ip runner_ip=$runner_ip"
+          test -n "$egress_ip" || { echo "::error::no egress_ip in /health"; exit 1; }
+          test "$egress_ip" != "$runner_ip" || { echo "::error::egress_ip equals the runner IP"; exit 1; }
+          # VPNGate egress must be carried by sing-box, and no builtin WARP helper
+          # (wgcf/wireproxy) may be running.
+          pgrep -af 'sing-box run' | tee /tmp/procs-singbox.txt
+          grep -q 'sing-box' /tmp/procs-singbox.txt
+          pgrep -af 'opencode2api' | tee /tmp/procs-o2a.txt
+          grep -q 'opencode2api' /tmp/procs-o2a.txt
+          if pgrep -af 'wgcf|wireproxy' > /tmp/procs-forbidden.txt; then
+            echo "::error::forbidden egress helper is running"
+            cat /tmp/procs-forbidden.txt
+            exit 1
+          fi
+
+      - name: models
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/models.json -w '%{http_code}' --max-time 60 \
+            -H "Authorization: Bearer $NODE_TOKEN" \
+            "http://127.0.0.1:$PORT/v1/models" || true)
+          echo "models_http=$code"
+          cat /tmp/models.json; echo
+          [ "$code" = "200" ] || { echo "::error::/v1/models did not return 200"; exit 1; }
+          jq -e '(.data | type) == "array" and (.data | length) > 0' /tmp/models.json
+
+      - name: chat completion
+        run: |
+          set -euo pipefail
+          payload='{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"Reply with the single word: pong"}],"max_tokens":8,"stream":false}'
+          chat_code=$(curl -sS -o /tmp/chat.json -w '%{http_code}' --max-time 300 \
+            -H "Authorization: Bearer $NODE_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "$payload" \
+            "http://127.0.0.1:$PORT/v1/chat/completions" || true)
+          echo "chat_http=$chat_code"
+          cat /tmp/chat.json || true
+          echo
+          [ "$chat_code" = "200" ] || {
+            echo "::error::chat did not return 200 (http=$chat_code); 429 is reported as-is"
+            grep -aiE 'warp|429|rotate|free tier|anonymous|error' "$LOG_DIR"/*.log 2>/dev/null | tail -n 120 || true
+            exit 1
+          }
+          jq -e '(.choices | type) == "array" and (.choices | length) > 0' /tmp/chat.json
+          echo "chat 200 with choices"
+
+      - name: collect evidence
+        if: always()
+        run: |
+          mkdir -p /tmp/evidence
+          cp /tmp/health.json /tmp/status.json /tmp/manifest.json /tmp/models.json /tmp/chat.json /tmp/evidence/ 2>/dev/null || true
+          cp /tmp/procs-*.txt /tmp/evidence/ 2>/dev/null || true
+          cp /tmp/node-vpngate.log /tmp/evidence/ 2>/dev/null || true
+          ls -la /tmp/evidence || true
+          echo "--- node.log tail ---"
+          tail -n 80 "$LOG_DIR/node.log" 2>/dev/null || true
+          echo "--- opencode2api healthz ---"
+          curl -sS --max-time 10 "http://127.0.0.1:$(jq -r '.listen' "$LOG_DIR/opencode2api.json" 2>/dev/null | sed 's/.*://')/healthz" 2>/dev/null || true
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode2api-vpngate-${{ matrix.node }}-evidence
+          include-hidden-files: true
+          path: |
+            .zen-o2a/**
+            /tmp/evidence/**
+          if-no-files-found: ignore
+
+      - name: stop node
+        if: always()
+        run: |
+          if [ -f /tmp/node-vpngate.pid ]; then
+            kill "$(cat /tmp/node-vpngate.pid)" 2>/dev/null || true
+            sleep 2
+            kill -9 "$(cat /tmp/node-vpngate.pid)" 2>/dev/null || true
+          fi
+          pkill -f 'opencode2api' 2>/dev/null || true
+          pkill -f 'sing-box run' 2>/dev/null || true
