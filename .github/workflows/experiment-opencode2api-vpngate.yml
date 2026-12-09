@@ -2,7 +2,7 @@ name: experiment-opencode2api-vpngate
 
 on:
   push:
-    branches: [experiment/opencode2api-vpngate]
+    branches: [experiment/opencode2api-vpngate, experiment/opencode2api-merged]
   workflow_dispatch:
 
 permissions:

@@ -2,7 +2,7 @@ name: experiment-opencode2api-wireproxy
 
 on:
   push:
-    branches: [experiment/opencode2api-wireproxy]
+    branches: [experiment/opencode2api-wireproxy, experiment/opencode2api-merged]
   workflow_dispatch:
 
 permissions:

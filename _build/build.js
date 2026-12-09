@@ -10,7 +10,7 @@ const update = fs.readFileSync(path.join(__dirname, 'update.block.js'), 'utf8');
 // relay, tunnel, lite, paas and cpu variants are archived under _build/legacy/;
 // restore their targets here if they are ever needed again.
 const targets = [
-  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.10.1-o2a' },
+  { template: 'vpngate', nodeId: 'vpngate-1', fallback: 'true', block: 'vpngate.block.js', extras: ['links.js', 'curlfix.js'], version: '2026.12.10.2-o2a' },
   { template: 'warp', nodeId: 'warp-1', fallback: 'false', block: 'warp.block.js', extras: ['links.js'], version: '2026.12.09.1' },
 ];
 
