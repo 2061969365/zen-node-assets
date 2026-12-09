@@ -291,7 +291,17 @@ jobs:
           done
           echo "after stop health=$stop_code"
           [ "$stop_code" = "503" ] || [ "$stop_code" = "000" ]
-          curl -fsS -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/start" >/dev/null
+          # /stop answers before stopAll() clears maintenanceInFlight; /start is
+          # intentionally 409 while that teardown is still running. Retry the
+          # start instead of racing the stop promise.
+          start_code=""
+          for i in $(seq 1 30); do
+            start_code=$(curl -s -o /tmp/start.json -w '%{http_code}' -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/start" || true)
+            [ "$start_code" = "202" ] && break
+            sleep 1
+          done
+          echo "start status=$start_code body=$(cat /tmp/start.json 2>/dev/null || true)"
+          [ "$start_code" = "202" ]
           code=""
           for i in $(seq 1 150); do
             code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" || true)
