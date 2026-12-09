@@ -5,7 +5,7 @@
  * zen-node single-file deployment (generated)
  *
  * Template: warp
- * Version:  2026.12.09.1
+ * Version:  2026.12.09.2-exp1
  *
  * Deploy:
  *   1) Put this file on the host as index.js
@@ -50,7 +50,7 @@ http.globalAgent.maxFreeSockets = 4;
 http.globalAgent.keepAliveMsecs = 1000;
 
 const TEMPLATE = 'warp';
-const VERSION = '2026.12.09.1';
+const VERSION = '2026.12.09.2-exp1';
 const DEFAULT_NODE_ID = 'warp-1';
 const DEFAULT_ALLOW_FALLBACK = false;
 const DEFAULT_ASSETS_BASE = 'https://github.com/2061969365/zen-node-assets/releases/download/v2026.12.02';
@@ -143,22 +143,20 @@ const EGRESS_MODE = String(env.EGRESS_MODE || 'auto').toLowerCase() === 'direct'
 let ALLOW_DIRECT_FALLBACK = env.ALLOW_DIRECT_FALLBACK == null ? DEFAULT_ALLOW_FALLBACK : env.ALLOW_DIRECT_FALLBACK !== '0';
 let MAX_RUN_SEC = Number(env.MAX_RUN_SEC || 0);
 let PROBE_INTERVAL_SEC = Math.max(30, Number(env.PROBE_INTERVAL_SEC || 300));
-const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 90 : env.ROTATE_429_GRACE_SEC));
+// A 429 is no longer ignored after a gateway restart: 0 disables the grace
+// window, so the first real-traffic 429 immediately enters 429 recovery.
+const ROTATE_429_GRACE_SEC = Math.max(0, Number(env.ROTATE_429_GRACE_SEC == null ? 0 : env.ROTATE_429_GRACE_SEC));
 const BOOT_PROBE_TRIES = Math.max(0, Number(env.BOOT_PROBE_TRIES == null ? 8 : env.BOOT_PROBE_TRIES));
 const BOOT_PROBE_TIMEOUT_SEC = Math.max(10, Number(env.BOOT_PROBE_TIMEOUT_SEC || 60));
-// Boot probing: a 429 means the free quota for this egress IP is gone, so it
-// is worth rotating. Anything else (timeout / 5xx / socket error) is usually a
-// cold gateway or a transient blip -- retry the same egress instead of burning
-// a fresh WARP account on every attempt.
-const BOOT_PROBE_ROTATE_MIN = Math.max(1, Number(env.BOOT_PROBE_ROTATE_MIN || 2));
-const BOOT_PROBE_MAX_ROTATE = Math.max(0, Number(env.BOOT_PROBE_MAX_ROTATE == null ? 4 : env.BOOT_PROBE_MAX_ROTATE));
+// Non-429 probing (timeout / 5xx / socket error) is a cold gateway or a blip,
+// so it keeps a bounded retry on the same egress. 429 never uses this budget.
 const BOOT_PROBE_RETRY_SEC = Math.max(0, Number(env.BOOT_PROBE_RETRY_SEC == null ? 2 : env.BOOT_PROBE_RETRY_SEC));
-// How many times a 429 may be answered with a fresh gateway session before the
-// egress is rotated. 429 is a per-session free-quota answer, so rotating first
-// burned a 30-60s pool walk for a condition that a new session clears.
-const BOOT_SESSION_RESETS = Math.max(0, Number(env.BOOT_SESSION_RESETS == null ? 3 : env.BOOT_SESSION_RESETS));
-// Periodic real-completion probe. 3600 = hourly; 0 disables it.
-const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 3600 : env.PROBE_CHAT_INTERVAL_SEC));
+// Periodic real-completion probe. 300 = every five minutes; 0 disables it.
+const PROBE_CHAT_INTERVAL_SEC = Math.max(0, Number(env.PROBE_CHAT_INTERVAL_SEC == null ? 300 : env.PROBE_CHAT_INTERVAL_SEC));
+// CI-only hooks for .github/workflows/experiment-429.yml. Both are inert on a
+// production node: fake probes require EXPERIMENT_FAKE_PROBE_OK=1 explicitly.
+const EXPERIMENT_FAKE_429_CYCLES = Math.max(0, Number(env.EXPERIMENT_FAKE_429_CYCLES || 0));
+const EXPERIMENT_FAKE_PROBE_OK = String(env.EXPERIMENT_FAKE_PROBE_OK || '') === '1';
 const HEARTBEAT_SEC = Math.max(0, Number(env.HEARTBEAT_SEC == null ? 300 : env.HEARTBEAT_SEC));
 const PROBE_MODEL = String(env.PROBE_MODEL || 'deepseek-v4.1-flash-free');
 // Automatic rotate policy. ROTATE_429_THRESHOLD=0 disables 429 rotation.
@@ -732,7 +730,21 @@ function httpPostJson(port, pathname, body, timeoutMs = 60000) {
   });
 }
 
+let experimentProbeCount = 0;
+
 async function probeChat() {
+  if (EXPERIMENT_FAKE_PROBE_OK) {
+    if (experimentProbeCount < EXPERIMENT_FAKE_429_CYCLES) {
+      experimentProbeCount++;
+      log(`experiment: fake probe 429 ${experimentProbeCount}/${EXPERIMENT_FAKE_429_CYCLES}`);
+      return { status: 429, body: '{"error":{"type":"FreeUsageLimitError","message":"experiment fake 429"}}' };
+    }
+    if (experimentProbeCount === EXPERIMENT_FAKE_429_CYCLES) {
+      experimentProbeCount++;
+      log('experiment: fake probe 200');
+      return { status: 200, body: '{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]}' };
+    }
+  }
   const body = JSON.stringify({
     model: PROBE_MODEL,
     messages: [{ role: 'user', content: '只回复 ok' }],
@@ -768,95 +780,164 @@ function recordProbe(context, status, ok, extra) {
 }
 
 let probeInFlight = false;
-// Same recovery ladder as the boot probe, for rotate and periodic checks.
-// Runs at most one probe at a time and never calls rotate(), so the caller can
-// hold state.rotateInFlight while it runs.
+
+async function probeOnce() {
+  const startedAt = Date.now();
+  try {
+    const r = await probeChat();
+    return {
+      status: r ? r.status : 0,
+      body: r ? String(r.body || '') : '',
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (e) {
+    return {
+      status: 0,
+      body: String((e && e.message) || 'probe error'),
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+}
+
+// Any 429 -- boot, real traffic, post-rotate or periodic -- enters this loop.
+// Clear the stored sessions, rotate the egress (a fresh WARP account or the
+// next VPNGate node), verify the new exit, restart the gateway exactly once,
+// then probe immediately. A second 429 repeats the whole cycle with no
+// attempt cap; only a real 200 (a body with "choices") ends the loop.
+// Non-429 failures keep a small bounded retry on the same egress; they never
+// consume the infinite 429 budget.
+async function recover429(context) {
+  let cycle = 0;
+  let cycleFails = 0;
+  while (true) {
+    if (state.stopRequested || state.phase === 'stopped' || shuttingDown) {
+      log(`recover429 (${context}): interrupted before cycle ${cycle + 1} (stop requested)`);
+      return false;
+    }
+    cycle++;
+    let cleared = 0;
+    try {
+      cleared = await clearGatewaySessions();
+    } catch (e) {
+      log(`recover429 (${context}) cycle ${cycle}: clearing sessions failed: ${(e && e.message) || String(e)}`);
+    }
+    log(`recover429 (${context}) cycle ${cycle}: cleared ${cleared} session id(s)`);
+    if (state.stopRequested || state.phase === 'stopped') return false;
+
+    if (EGRESS_MODE === 'auto') {
+      try {
+        await rotateEgress('429');
+      } catch (e) {
+        cycleFails++;
+        log(`recover429 (${context}) cycle ${cycle}: rotate failed (${cycleFails}/3): ${(e && e.message) || String(e)}`);
+        if (state.stopRequested) return false;
+        if (cycleFails >= 3) return false;
+        if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+        continue;
+      }
+      // A fresh tunnel/exit invalidates the old IPv6 answer. verifyEgress()
+      // probes it again immediately once the new egress answers.
+      state.egress.ip6 = '';
+      lastIpv6Probe = 0;
+      const egressOk = await verifyEgress(60000, true);
+      if (state.stopRequested || state.phase === 'stopped') return false;
+      if (!egressOk) {
+        cycleFails++;
+        log(`recover429 (${context}) cycle ${cycle}: new egress failed verification (${cycleFails}/3)`);
+        if (cycleFails >= 3) return false;
+        continue;
+      }
+      cycleFails = 0;
+      log(`recover429 (${context}) cycle ${cycle}: new egress ${state.egress.ip || 'unknown'} ip6=${state.egress.ip6 || 'none'}`);
+    }
+
+    // The gateway keeps the session in memory, so one restart per cycle forces
+    // a fresh registration. It lives here, not inside clearGatewaySessions(),
+    // so the loop controls exactly one restart per cycle.
+    if (state.gateway) {
+      try { await state.gateway.stop(); } catch {}
+      state.gateway = null;
+    }
+    startGateway(EGRESS_MODE === 'auto');
+    const health = await waitGatewayHealth(120000);
+    if (state.stopRequested || state.phase === 'stopped') return false;
+    if (!health) {
+      cycleFails++;
+      log(`recover429 (${context}) cycle ${cycle}: gateway health timeout (${cycleFails}/3)`);
+      if (cycleFails >= 3) return false;
+      continue;
+    }
+    state.gatewayHealth = health;
+    state.runId = health.run_id || state.runId;
+    state.egressIp = health.egress_ip || state.egress.ip || '';
+    state.up429 = Number((health.stats && health.stats.up429) || 0);
+    state.up429Base = state.up429;
+    state.lastRotateAt = Date.now();
+    log(`recover429 (${context}) cycle ${cycle}: gateway restarted egress=${state.egress.ip || state.egressIp || 'direct'} run=${state.runId}`);
+
+    let non429 = 0;
+    const non429Max = Math.max(1, BOOT_PROBE_TRIES);
+    while (true) {
+      const r = await probeOnce();
+      if (r.status === 200 && probeBodyLooksLikeCompletion(r.body)) {
+        recordProbe(context, 200, true, { attempt: cycle, latencyMs: r.latencyMs });
+        log(`recover429 (${context}) cycle ${cycle}: probe 200 real completion ${r.latencyMs}ms`);
+        return true;
+      }
+      if (r.status === 200) {
+        log(`recover429 (${context}) cycle ${cycle}: fake 200 without choices: ${probeBodySnippet(r.body)}`);
+      } else {
+        log(`recover429 (${context}) cycle ${cycle}: probe ${r.status} ${probeBodySnippet(r.body)}`);
+      }
+      if (r.status === 429) {
+        recordProbe(context, 429, false, { attempt: cycle, latencyMs: r.latencyMs, body: r.body });
+        log(`recover429 (${context}) cycle ${cycle}: still 429; repeating the cycle`);
+        non429 = 0;
+        break;
+      }
+      non429++;
+      recordProbe(context, r.status, false, { attempt: cycle, latencyMs: r.latencyMs, body: r.body });
+      log(`recover429 (${context}) cycle ${cycle}: non-429 failure (${non429}/${non429Max})`);
+      if (non429 >= non429Max) return false;
+      if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
+      if (state.stopRequested || state.phase === 'stopped') return false;
+    }
+  }
+}
+
+// Bounded retries for non-429 results, and the shared recover429() loop for a
+// 429. Used by boot, rotate and the periodic chat check.
 async function probeChatWithRecovery(context) {
   if (probeInFlight) {
     log(`probe (${context}) skipped: another probe is in flight`);
     return false;
   }
   probeInFlight = true;
-  // BOOT_PROBE_TRIES=0 disables the boot probe only; an explicit rotate/hourly
-  // probe still gets one attempt instead of recording a false failure.
-  // The hourly probe is a health sample, not a repair job: resetting sessions
-  // and rotating egress every hour is worse than reporting the 429 as-is.
-  const periodic = context === 'periodic';
-  const tries = periodic ? 1 : Math.max(1, BOOT_PROBE_TRIES);
+  const tries = Math.max(1, BOOT_PROBE_TRIES);
   try {
-    let sessionResets = 0;
-    let rotations = 0;
-    let attempt = 0;
-    let lastStatus = 0;
-    let lastLatencyMs = 0;
-    let lastBody = '';
-    for (attempt = 1; attempt <= tries; attempt++) {
-      const startedAt = Date.now();
-      let r = null;
-      let err = null;
-      try {
-        r = await probeChat();
-      } catch (e) {
-        err = e;
-      }
-      lastLatencyMs = Date.now() - startedAt;
-      lastStatus = r ? r.status : 0;
-      lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
-      if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
-        recordProbe(context, 200, true, { attempt, latencyMs: lastLatencyMs });
-        log(`probe (${context}) #${attempt}/${tries} -> 200 real completion ${lastLatencyMs}ms`);
+    let last = { status: 0, body: 'no attempt', latencyMs: 0 };
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      last = await probeOnce();
+      if (last.status === 200 && probeBodyLooksLikeCompletion(last.body)) {
+        recordProbe(context, 200, true, { attempt, latencyMs: last.latencyMs });
+        log(`probe (${context}) #${attempt}/${tries} -> 200 real completion ${last.latencyMs}ms`);
         return true;
       }
-      if (lastStatus === 200) {
-        log(`probe (${context}) #${attempt}/${tries} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
+      if (last.status === 200) {
+        log(`probe (${context}) #${attempt}/${tries} -> fake 200 without choices: ${probeBodySnippet(last.body)}`);
       } else {
-        log(`probe (${context}) #${attempt}/${tries} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
+        log(`probe (${context}) #${attempt}/${tries} -> ${last.status} ${probeBodySnippet(last.body)}`);
       }
-      if (periodic || attempt >= tries) break;
-      // A 429 is a per-session answer: clear the session first, and only walk
-      // the egress pool once those resets are spent.
-      if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-        sessionResets++;
-        log(`probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-        try {
-          await resetGatewaySession();
-        } catch (e) {
-          log('probe session reset failed:', (e && e.message) || String(e));
-        }
-        continue;
+      if (last.status === 429) {
+        // No session-reset/rotate budget here: every 429 uses the same
+        // unlimited clear -> rotate -> restart -> probe loop.
+        return await recover429(context);
       }
-      // A direct-fallback node has no egress to rotate; restarting the gateway
-      // with proxy=true here would point it at a dead port.
-      if (lastStatus === 429 && EGRESS_MODE === 'auto' && state.egress.state === 'running'
-        && !state.egressFallbackToDirect && rotations < BOOT_PROBE_MAX_ROTATE) {
-        rotations++;
-        log(`probe rotating egress for 429 (${rotations}/${BOOT_PROBE_MAX_ROTATE})`);
-        try {
-          await rotateEgress('probe');
-        } catch (e) {
-          log('probe rotate failed:', (e && e.message) || String(e));
-          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
-          continue;
-        }
-        if (state.gateway) await state.gateway.stop();
-        startGateway(true);
-        const health = await waitGatewayHealth(120000);
-        if (!health) {
-          log('probe rotate: gateway health timeout');
-          break;
-        }
-        state.gatewayHealth = health;
-        state.runId = health.run_id || state.runId;
-        state.egressIp = health.egress_ip || state.egress.ip || '';
-        state.up429 = Number((health.stats && health.stats.up429) || 0);
-        state.up429Base = state.up429;
-        state.lastRotateAt = Date.now();
-        continue;
-      }
+      if (attempt >= tries) break;
       if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
     }
-    recordProbe(context, lastStatus, false, { attempt, latencyMs: lastLatencyMs, body: lastBody });
-    log(`probe (${context}) failed after ${attempt} attempt(s): status=${lastStatus} ${probeBodySnippet(lastBody)}`);
+    recordProbe(context, last.status, false, { attempt: tries, latencyMs: last.latencyMs, body: last.body });
+    log(`probe (${context}) failed after ${tries} attempt(s): status=${last.status} ${probeBodySnippet(last.body)}`);
     return false;
   } finally {
     probeInFlight = false;
@@ -1003,6 +1084,7 @@ const state = {
   lastEgressCheck: 0,
   updating: false,
   restarting: false,
+  stopRequested: false,
 };
 
 let bootstrapInFlight = false;
@@ -1076,7 +1158,7 @@ async function probeIpv6() {
   return '';
 }
 
-async function verifyEgress(timeoutMs = 30000) {
+async function verifyEgress(timeoutMs = 30000, forceIpv6 = false) {
   const deadline = Date.now() + timeoutMs;
   let last = 'no attempt';
   while (Date.now() < deadline) {
@@ -1089,7 +1171,11 @@ async function verifyEgress(timeoutMs = 30000) {
           state.egress.state = 'running';
           state.egress.lastCheck = new Date().toISOString();
           state.lastEgressCheck = Date.now();
-          if (Date.now() - lastIpv6Probe > 600000) {
+          if (forceIpv6) {
+            // A rotated exit must report its new IPv6 identity immediately.
+            lastIpv6Probe = Date.now();
+            await probeIpv6();
+          } else if (Date.now() - lastIpv6Probe > 600000) {
             lastIpv6Probe = Date.now();
             probeIpv6().catch(() => {});
           }
@@ -1108,30 +1194,41 @@ async function verifyEgress(timeoutMs = 30000) {
   return false;
 }
 
-// Drop the stored gateway session so the next request registers a new one.
-// opencode.ai's free quota is attached to the session, not the exit IP, which is
-// why a 429 survived a full node rotation.
-async function resetGatewaySession() {
+// Archive and empty the stored gateway session table. This deliberately does
+// not touch the gateway process: 429 recovery needs exactly one restart after
+// the egress has been rotated, and keeping the two operations separate makes
+// that ordering explicit.
+async function clearGatewaySessions() {
   const p = path.join(LOG_DIR, 'shim_sessions.json');
   let count = 0;
+  let ids = [];
   try {
     const raw = await fsp.readFile(p, 'utf8');
     const data = JSON.parse(raw);
     if (data && typeof data === 'object') {
-      const ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
+      ids = Object.values(data).map((v) => (v && v.ses) || '').filter(Boolean);
       count = ids.length;
-      if (ids.length) {
-        // Keep a record: a reused poisoned session must be diagnosable later.
-        try {
-          await fsp.appendFile(
-            path.join(LOG_DIR, 'poison_archive.txt'),
-            `# window ended ${new Date().toISOString()} (${ids.length} ids) [reset]\n${ids.join('\n')}\n`,
-          );
-        } catch {}
-      }
     }
   } catch {}
+  // Always record the window, including an empty or absent one: the CI
+  // experiment produces no real session traffic, and a stuck 429 still needs
+  // proof that recovery actually cleared state.
+  try {
+    await fsp.appendFile(
+      path.join(LOG_DIR, 'poison_archive.txt'),
+      `# window ended ${new Date().toISOString()} (${ids.length} ids) [429]\n${ids.join('\n')}${ids.length ? '\n' : ''}`,
+    );
+  } catch {}
   await fsp.writeFile(p, '{}');
+  log(`gateway sessions cleared (${count} dropped)`);
+  return count;
+}
+
+// Kept for callers that still expect clear-plus-restart in one step. The 429
+// probe paths no longer use this: they call clearGatewaySessions() and restart
+// once inside recover429().
+async function resetGatewaySession() {
+  const count = await clearGatewaySessions();
   // The gateway keeps the session in memory, so restart it to force a re-register.
   if (state.gateway && !state.gateway.exited) {
     try { await state.gateway.stop(); } catch {}
@@ -1142,7 +1239,6 @@ async function resetGatewaySession() {
     const useProxy = EGRESS_MODE === 'auto' && state.egress && state.egress.state === 'running';
     startGateway(useProxy);
   }
-  log(`gateway session reset (${count} dropped)`);
   return count;
 }
 
@@ -1245,6 +1341,7 @@ async function prepareAssets(refresh = false) {
 async function startAll(carriedAssetChanges = []) {
   if (bootstrapInFlight) return;
   bootstrapInFlight = true;
+  state.stopRequested = false;
   let assetChanges = Array.isArray(carriedAssetChanges) ? carriedAssetChanges : [];
   let stage = 'prepare';
   state.lastBootstrapAt = Date.now();
@@ -1298,94 +1395,20 @@ async function startAll(carriedAssetChanges = []) {
     state.lastRotateAt = Date.now();
     stage = 'probe';
     if (useProxy && BOOT_PROBE_TRIES > 0) {
-      let bootOk = false;
-      let bootFails = 0;
-      let bootRotations = 0;
-      let sessionResets = 0;
-      let bootAttempt = 0;
-      let lastStatus = 0;
-      let lastLatencyMs = 0;
-      let lastBody = '';
-      let lastFake = false;
-      for (let attempt = 1; attempt <= BOOT_PROBE_TRIES; attempt++) {
-        bootAttempt = attempt;
-        const startedAt = Date.now();
-        let r = null;
-        let err = null;
-        try {
-          r = await probeChat();
-        } catch (e) {
-          err = e;
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} error: ${e.message}`);
-        }
-        lastLatencyMs = Date.now() - startedAt;
-        lastStatus = r ? r.status : 0;
-        lastBody = r ? String(r.body || '') : String((err && err.message) || 'probe error');
-        lastFake = lastStatus === 200 && !probeBodyLooksLikeCompletion(lastBody);
-        if (lastStatus === 200 && probeBodyLooksLikeCompletion(lastBody)) {
-          bootOk = true;
-          recordProbe('boot', 200, true, { attempt, latencyMs: lastLatencyMs });
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> 200 real completion ${lastLatencyMs}ms`);
-          break;
-        }
-        bootFails++;
-        if (lastStatus === 200) {
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> fake 200 without choices: ${probeBodySnippet(lastBody)}`);
-        } else {
-          log(`boot probe #${attempt}/${BOOT_PROBE_TRIES} -> ${lastStatus} ${probeBodySnippet(lastBody)}`);
-        }
-        if (attempt >= BOOT_PROBE_TRIES) break;
-        // A 429 is a per-session free-quota answer, so the first reaction must
-        // be a fresh session on the same exit -- not a 30-60s node rotation
-        // that lands on an equally exhausted node. Only rotate once the session
-        // retries are spent.
-        if (lastStatus === 429 && typeof resetGatewaySession === 'function' && sessionResets < BOOT_SESSION_RESETS) {
-          sessionResets++;
-          log(`boot probe 429: resetting gateway session (${sessionResets}/${BOOT_SESSION_RESETS})`);
-          try {
-            await resetGatewaySession();
-          } catch (e) {
-            log('session reset failed:', (e && e.message) || String(e));
-          }
-          continue;
-        }
-        const canRotate = lastStatus === 429
-          && bootFails >= BOOT_PROBE_ROTATE_MIN
-          && bootRotations < BOOT_PROBE_MAX_ROTATE;
-        if (!canRotate) {
-          if (BOOT_PROBE_RETRY_SEC > 0) await sleep(BOOT_PROBE_RETRY_SEC * 1000);
-          continue;
-        }
-        bootRotations++;
-        bootFails = 0;
-        log(`boot probe rotating egress (${bootRotations}/${BOOT_PROBE_MAX_ROTATE})`);
-        try {
-          await rotateEgress('429');
-        } catch (e) {
-          log('boot rotate failed:', e.message);
-          await sleep(2000);
-          continue;
-        }
-        if (state.gateway) await state.gateway.stop();
-        startGateway(true);
-        const h2 = await waitGatewayHealth(120000);
-        if (!h2) throw new Error('gateway health timeout after boot rotate');
-        state.gatewayHealth = h2;
-        state.up429 = Number((h2.stats && h2.stats.up429) || 0);
-        state.up429Base = state.up429;
-        state.egressIp = h2.egress_ip || state.egress.ip || '';
-        state.lastRotateAt = Date.now();
-      }
+      const bootOk = await probeChatWithRecovery('boot');
       if (!bootOk) {
-        recordProbe('boot', lastStatus, false, { attempt: bootAttempt, latencyMs: lastLatencyMs, body: lastBody });
-        if (!lastFake) {
-          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+        if (state.stopRequested || state.phase === 'stopped') {
+          throw new Error('boot chat probe interrupted by stop');
         }
         // A 200 without a completion is reported in /status.probe, but it is not
         // proof that the data plane is down: some gateways answer the probe with
         // an error envelope while real requests still work. Start, and let the
         // probe stay red instead of keeping the node offline.
-        log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
+        if (state.lastProbe && state.lastProbe.context === 'boot' && state.lastProbe.fake) {
+          log('boot probe: 200 without a completion; starting anyway (probe.ok=false)');
+        } else {
+          throw new Error(`boot chat probe failed after ${BOOT_PROBE_TRIES} tries`);
+        }
       }
     }
     state.phase = 'running';
@@ -1424,6 +1447,7 @@ async function startAll(carriedAssetChanges = []) {
 
 async function stopAll() {
   state.phase = 'stopped';
+  state.stopRequested = true;
   const gw = state.gateway;
   if (gw) {
     await gw.stop();
@@ -1498,7 +1522,9 @@ async function rotate(reason = 'manual') {
     log(`rotate start reason=${reason}`);
     if (EGRESS_MODE === 'auto') {
       await rotateEgress(reason);
-      if (!(await verifyEgress(60000))) throw new Error('egress check after rotate failed');
+      state.egress.ip6 = '';
+      lastIpv6Probe = 0;
+      if (!(await verifyEgress(60000, true))) throw new Error('egress check after rotate failed');
       state.egressFallbackToDirect = false;
     }
     if (state.gateway) await state.gateway.stop();
@@ -1585,8 +1611,15 @@ function startWatchdog() {
           state.up429Base = up429;
           log(`watchdog: ignoring 429 during ${ROTATE_429_GRACE_SEC}s startup grace (${up429})`);
         } else {
-          log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), rotating`);
-          await rotate('429');
+          log(`watchdog: up429 ${state.up429Base} -> ${up429} (threshold ${ROTATE_429_THRESHOLD}), entering 429 recovery`);
+          state.rotateInFlight = true;
+          try {
+            await recover429('traffic');
+          } catch (e) {
+            log('watchdog 429 recovery failed:', (e && e.message) || String(e));
+          } finally {
+            state.rotateInFlight = false;
+          }
         }
       }
     }

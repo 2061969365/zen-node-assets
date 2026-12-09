@@ -1,0 +1,45 @@
+name: experiment-429
+
+on:
+  push:
+    branches: [experiment/429-loop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    name: experiment-${{ matrix.template }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        template:
+          - warp
+          - warp-wireproxy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 429 recovery
+        env:
+          TEMPLATE: ${{ matrix.template }}
+        run: |
+          chmod +x scripts/experiment-429.sh
+          bash scripts/experiment-429.sh "$TEMPLATE"
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-429-${{ matrix.template }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: |
+            .zen/**
+            experiment-${{ matrix.template }}.log
+          if-no-files-found: ignore

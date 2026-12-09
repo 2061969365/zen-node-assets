@@ -40,9 +40,10 @@ No root, no `package.json`, no `npm install`, no Dockerfile.
 | `ROTATE_429_THRESHOLD` | no | `1` | rotate after N new upstream 429s; `0` disables |
 | `ROTATE_EGRESS_FAILS` | no | `3` | rotate after N consecutive egress failures |
 | `ROTATE_INTERVAL_SEC` | no | `0` | periodic rotate interval; 0 disables |
-| `ROTATE_429_GRACE_SEC` | no | `90` | ignore upstream 429s during the first N seconds after gateway start |
-| `BOOT_PROBE_TRIES` | no | `12` (`warp-wireproxy`), `8` (`warp`/`vpngate`) | `/v1/chat/completions` probes before reporting running; each 429 rotates the egress; `0` disables |
+| `ROTATE_429_GRACE_SEC` | no | `0` | ignore upstream 429s during the first N seconds after gateway start; `0` recovers immediately |
+| `BOOT_PROBE_TRIES` | no | `12` (`warp-wireproxy`), `8` (`warp`/`vpngate`) | `/v1/chat/completions` probes before reporting running; each 429 enters the unlimited recovery loop; `0` disables |
 | `BOOT_PROBE_TIMEOUT_SEC` | no | `60` | per boot-probe timeout |
+| `PROBE_CHAT_INTERVAL_SEC` | no | `300` | periodic `/v1/chat/completions` probe; a 429 enters the unlimited recovery loop; `0` disables |
 | `PROBE_MODEL` | no | `deepseek-v4.1-flash-free` | model used for the boot probe |
 | `WARP_ENDPOINT` | no | `162.159.192.1:2408` | outer WireGuard endpoint, kept IPv4 so hosts without IPv6 can connect |
 | `WARP_DNS` | no | `1.1.1.1` | DNS pushed into the tunnel; DoH for `warp`, UDP resolver for `warp-wireproxy` |
@@ -64,7 +65,7 @@ No root, no `package.json`, no `npm install`, no Dockerfile.
 
 `NODE_TOKEN` no longer regenerates on restart: it uses `NODE_TOKEN` if set, otherwise the fixed default baked into `index.js`. The effective token is always written to `LOG_DIR/node-token`. Because the default is public in this repo, set `NODE_TOKEN` per node if the management API is reachable from untrusted networks.
 
-`warp` and `warp-wireproxy` keep both IPv4 and IPv6 tunnel addresses plus `::/0`; the outer endpoint stays IPv4 (`WARP_ENDPOINT`) so hosts without IPv6 can still bring the tunnel up, while IPv6-only destinations work inside it. `warp` sends DNS through the tunnel as DoH (`WARP_DNS`); `warp-wireproxy` resolves through the tunnel with `WARP_DNS`. On startup the node probes `/v1/chat/completions` and only reports `running` after a 200; 429s during boot trigger an egress rotate.
+`warp` and `warp-wireproxy` keep both IPv4 and IPv6 tunnel addresses plus `::/0`; the outer endpoint stays IPv4 (`WARP_ENDPOINT`) so hosts without IPv6 can still bring the tunnel up, while IPv6-only destinations work inside it. `warp` sends DNS through the tunnel as DoH (`WARP_DNS`); `warp-wireproxy` resolves through the tunnel with `WARP_DNS`. On startup the node probes `/v1/chat/completions` and only reports `running` after a real completion; a 429 enters the recovery loop described below.
 
 ## Memory
 
@@ -98,7 +99,9 @@ Because `PORT` is handed to `node index.js` by the panel, V8 flags cannot be inj
 
 The upstream free-usage counter is per **source IP**. WARP IPv4 egress is Cloudflare's shared NAT (often already exhausted, `FreeUsageLimitError`), while WARP IPv6 is a per-account `/128` that usually starts clean. `opencode.ai` has AAAA records, so a tunnel that really carries IPv6 has an independent, usually-fresh path.
 
-Every `rotate` re-registers wgcf, which yields a new WARP identity, a new `/128`, and usually a new NAT IPv4, so a boot 429 is a lottery over the pool. `BOOT_PROBE_TRIES` is 12 for `warp-wireproxy` and 8 for `warp`/`vpngate`; each 429 rotates and re-probes until one returns 200.
+Every `rotate` re-registers wgcf, which yields a new WARP identity, a new `/128`, and usually a new NAT IPv4, so a boot 429 is a lottery over the pool. A 429 is never given a fixed retry budget: the node archives and empties `shim_sessions.json` (`poison_archive.txt`), rotates the egress, verifies the new exit, restarts the gateway once, and probes again immediately. If the probe is still 429 the same cycle repeats with no attempt cap; only a real 200 whose body contains `"choices"` ends it. `BOOT_PROBE_TRIES` is 12 for `warp-wireproxy` and 8 for `warp`/`vpngate`; it bounds only the non-429 failures (timeout / 5xx / 200 without `choices`). The same `recover429()` loop serves boot, real-traffic watchdog, post-rotate, and periodic probes.
+
+The experiment branch can prove this deterministically with CI-only hooks, both off by default: `EXPERIMENT_FAKE_PROBE_OK=1` and `EXPERIMENT_FAKE_429_CYCLES=N` make the first `N` chat probes answer a fake 429 and probe `N+1` answer a fake completion, logging `experiment: fake probe ...` each time. The real egress rotation (wgcf registration / VPNGate switch) and gateway restarts still happen normally.
 
 `warp-wireproxy` was IPv4-only until `2026.11.27.16`: wireproxy parses `Address` with `strings.Split(value, ",")`, but go-ini shadows repeated keys and `Key.String()` returned only one of the two `Address =` lines, so the netstack never got the v6 address. Emitting `Address = v4, v6` on one line fixes it. `/status.egress.ip6` (AAAA-only echo probe) reports the result.
 
@@ -169,7 +172,7 @@ Console integration plan: [docs/console-native-template-push.md](docs/console-na
 
 The node polls `/health` every 15 s. A rotate is triggered by:
 
-- upstream `stats.up429` growing by `ROTATE_429_THRESHOLD` (default 1)
+- upstream `stats.up429` growing by `ROTATE_429_THRESHOLD` (default 1) enters the same unlimited 429 recovery loop
 - `ROTATE_EGRESS_FAILS` consecutive egress failures (checked every `PROBE_INTERVAL_SEC`)
 - `MAX_RUN_SEC` reached
 - `ROTATE_INTERVAL_SEC` reached (default off)
@@ -180,6 +183,8 @@ Per template:
 - `warp` / `warp-wireproxy` — deletes the wgcf account/profile, re-registers, and rebuilds the tunnel, giving a new WARP identity/IP.
 
 After a successful rotate the gateway restarts and the `up429` baseline resets. `POST /_zen/node/v1/apply` also accepts `ROTATE_429_THRESHOLD`, `ROTATE_EGRESS_FAILS`, `ROTATE_INTERVAL_SEC` at runtime.
+
+Every 429 path — boot, watchdog traffic, post-rotate and the periodic chat probe — calls `recover429(context)`: archive + clear `shim_sessions.json`, `rotateEgress`, reset `egress.ip6`, verify the new exit (refreshing the IPv6 probe immediately), restart the gateway exactly once, and probe. The loop is a `while`, logs each cycle, the cleared session count and the new egress, and stops early only when `state.stopRequested` / shutdown is set. There is no cycle limit on 429s; a non-429 result uses the bounded probe retries instead.
 
 ## Logs
 
@@ -204,6 +209,7 @@ Release `v2026.11.27` contains:
 - `smoke-*`: `EGRESS_MODE=direct`, required — syntax, asset checksum, health, status/auth, SSE, restart, stop/start, rotate, watchdog.
 - `egress-*`: `EGRESS_MODE=auto`, non-blocking — real VPNGate/WARP/wireproxy egress report.
 - `update-*`: self-update — bad SHA rejected, version bump applied, process restarted, `.bak` created, rollback restores the old version.
+- `experiment-429`: runs only on `experiment/429-loop`; real `warp` / `warp-wireproxy` egress with fake probe 429s (`EXPERIMENT_FAKE_429_CYCLES=2`) proving two clear → wgcf rotate → gateway restart cycles, two `poison_archive.txt` windows and a final `state=running` with `probe.ok=true`. Logs and status are uploaded on failure.
 
 ## Regenerate
 
