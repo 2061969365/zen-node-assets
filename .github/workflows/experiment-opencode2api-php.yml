@@ -1,0 +1,160 @@
+name: experiment-opencode2api-php
+
+on:
+  push:
+    branches: [experiment/opencode2api-php]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: o2a-php-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  php-relay:
+    name: php-relay anonymous+usque-socks5
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install php and tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends php-cli php-curl php-zip jq curl
+          php -v
+          php -m | grep -Ei 'curl|zlib' || true
+          jq --version
+          curl --version | head -n 1
+
+      - name: static checks
+        run: |
+          set -euo pipefail
+          php -l php-relay/index.php
+          python3 scripts/check-php-relay.py php-relay/index.php
+          python3 scripts/check-php-locks.py php-relay/index.php
+          python3 scripts/test-php-tar-extract.py
+
+      - name: start php relay and wait for healthz
+        run: |
+          set -euo pipefail
+          export ZEN_PORT=18081
+          export WARP_PORT=18080
+          export LOG_DIR="$PWD/.zen-php"
+          export NODE_TOKEN=ci-php-token
+          mkdir -p "$LOG_DIR" evidence
+          nohup php -S 127.0.0.1:8080 php-relay/index.php > "$LOG_DIR/php-server.log" 2>&1 &
+          echo $! > "$LOG_DIR/php-server.pid"
+          echo "php_server_pid=$(cat "$LOG_DIR/php-server.pid")"
+
+          ok=0
+          for i in $(seq 1 60); do
+            # The first call boots usque + opencode2api inside the request; give
+            # it a long client timeout without killing the server.
+            body="$(curl -sS --max-time 600 "http://127.0.0.1:8080/healthz" || true)"
+            echo "attempt $i: ${body:0:200}"
+            if printf '%s' "$body" | jq -e '.ok == true' >/dev/null 2>&1; then
+              ok=1
+              printf '%s\n' "$body" > evidence/healthz.json
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::/healthz never reported ok=true"
+            curl -sS --max-time 30 "http://127.0.0.1:8080/status" > evidence/status-failed.json || true
+            exit 1
+          fi
+
+      - name: health, models, chat and config evidence
+        run: |
+          set -euo pipefail
+          BASE=http://127.0.0.1:8080
+
+          curl -sS --max-time 180 -o evidence/health.json "$BASE/health" || true
+          cat evidence/health.json | jq . || true
+
+          models_code="$(curl -sS --max-time 120 -o evidence/models.json -w '%{http_code}' "$BASE/v1/models" || true)"
+          echo "models_http=$models_code" | tee evidence/models.code
+          jq -r '.data[]?.id' evidence/models.json 2>/dev/null | sort -u > evidence/models.ids || true
+          echo "model_count=$(wc -l < evidence/models.ids)" >> evidence/models.code
+          if [ "$models_code" != "200" ]; then
+            echo "::warning::/v1/models returned $models_code"
+          fi
+
+          payload="$(jq -nc --arg m 'deepseek-v4.1-flash-free' \
+            '{model:$m,messages:[{role:"user",content:"Reply with the single word: pong"}],max_tokens:8,stream:false}')"
+          chat_code="$(curl -sS --max-time 300 -o evidence/chat.json -w '%{http_code}' \
+            -H 'Content-Type: application/json' -d "$payload" "$BASE/v1/chat/completions" || true)"
+          echo "chat_http=$chat_code" | tee evidence/chat.code
+          cat evidence/chat.json || true
+          case "$chat_code" in
+            200)
+              if jq -e '(.choices|type)=="array" and (.choices|length)>0' evidence/chat.json >/dev/null 2>&1; then
+                echo "chat_ok=200-with-choices" >> evidence/chat.code
+              else
+                echo "::error::chat returned 200 without a choices array"
+                exit 1
+              fi
+              ;;
+            429)
+              echo "chat_ok=429-free-tier-reported" >> evidence/chat.code
+              echo "::warning::chat returned 429; recorded without rotating (C plan)"
+              ;;
+            *)
+              echo "::error::chat returned $chat_code"
+              exit 1
+              ;;
+          esac
+
+          echo "=== requested config ==="
+          jq . .zen-php/opencode2api.requested.json
+          jq -e '.anonymous == true' .zen-php/opencode2api.requested.json >/dev/null
+          jq -e '(.zen_keys|length) == 0' .zen-php/opencode2api.requested.json >/dev/null
+          jq -e '(.go_keys|length) == 0' .zen-php/opencode2api.requested.json >/dev/null
+          jq -e '.warp.enabled == false' .zen-php/opencode2api.requested.json >/dev/null
+          jq -e '.proxies[0] | startswith("socks5://127.0.0.1:")' .zen-php/opencode2api.requested.json >/dev/null
+          jq -e '.upstream.anonymous == "https://opencode.ai/zen"' .zen-php/opencode2api.requested.json >/dev/null
+          echo "config_invariants=ok" | tee evidence/config.code
+
+          if pgrep -af 'zen-direct' >/dev/null 2>&1; then
+            echo "::error::a zen-direct process is running"
+            pgrep -af 'zen-direct' || true
+            exit 1
+          fi
+          if [ -e .zen-php/zen-direct ]; then
+            echo "::error::zen-direct binary is present in state_dir"
+            exit 1
+          fi
+          pgrep -af 'opencode2api' | tee evidence/processes.txt || true
+          echo "no_zen_direct=ok" | tee evidence/zen-direct.code
+
+      - name: stop relay
+        if: always()
+        run: |
+          set +e
+          for f in .zen-php/opencode2api.pid .zen-php/warp.pid .zen-php/php-server.pid; do
+            [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null
+          done
+          pkill -9 -f 'php -S 127.0.0.1:8080' 2>/dev/null
+          true
+
+      - name: upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: o2a-php-evidence
+          include-hidden-files: true
+          path: |
+            evidence/**
+            .zen-php/**
+            !.zen-php/opencode2api
+            !.zen-php/opencode2api.bak
+            !.zen-php/usque
+            !.zen-php/usque.bak
+            !.zen-php/opencode2api.key
+            !.zen-php/.opencode2api-*.tar.gz
+          if-no-files-found: ignore

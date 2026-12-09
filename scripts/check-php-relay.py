@@ -143,7 +143,7 @@ if 'zen_ensure_running' in src or 'zen_boot' in src or 'start_warp' in src:
 # dead, which is the failure this deployment already hit once.
 if 'start_warp' in src and "'/healthz'" in src:
     CHECKS.update({
-        'healthz checks the tunnel too': "'ok' => $gwUp && $warpUp" in src,
+        'healthz checks the tunnel too': '$ok = $gwUp && $warpUp' in src,
         'v1 checks the tunnel too': '!port_open($zenPort) || !port_open($warpPort)' in src,
     })
 
@@ -195,44 +195,56 @@ if 'start_warp' in src:
             'dns is ipv4': "' -d 1.1.1.1'" in src,
             'local-dns fallback': "' --local-dns'" in src,
             'socks probe before success': 'socks_probe' in src,
-            '429 triggers recovery': 'handle_429' in src and '$upstreamStatus === 429' in src,
-            'session cycle first': 'restart_warp_session' in src,
-            'identity is the second stage': 'rotate_identity_unlocked' in src,
-            'no nested lock in the 429 path': src.count('rotate_identity_unlocked(') >= 2,
-            'escalates on a repeat 429': 'consecutive429' in src,
-            'success clears the streak': 'note_success' in src,
-            'rotation is locked': 'LOCK_EX | LOCK_NB' in src,
-            'rotation drops the config': 'unlink(usque_config_file())' in src,
-            'tunnel stop is verified': 'function stop_warp' in src and 'still open after kill -9' in src,
-            'rotation uses the verified stop': 'stop_warp()' in src,
-            'egress change has a settle window': 'wait_egress_change' in src,
-            'no premature lastAt': "$state['lastAt'] = time();" not in src,
-            '429 body is logged': 'upstream 429 body' in src,
-            'quota is probed, not assumed': 'function probe_quota' in src,
-            'probe rotates on 429': 'quota_check' in src and '$rotateOn429' in src,
-            'quota heartbeat is throttled': 'QUOTA_PROBE_SEC' in src,
-            'heartbeat leaves the lock to the probe': (
-                'flock(' not in src.split('function quota_heartbeat')[1].split('\nfunction ')[0]
-            ) if 'function quota_heartbeat' in src else False,
-            'quota is reported': "'quota' => read_quota_state()" in src,
-            'served requests update the quota view': 'note_quota' in src,
-            'quota writes are serialised': (
-                'quota.lock' in src.split('function note_quota')[1].split('\nfunction ')[0]
-            ) if 'function note_quota' in src else False,
-            'a killed probe is retried': 'staleProbe' in src,
-            'manual rotate is POST only': "$path === '/rotate'" in src and "http_response_code(405)" in src,
             'socks5 listener bound': "' -b 127.0.0.1'" in src,
             'socks5 port passed': "' -p '" in src,
-            'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,
-            'HTTPS_PROXY is set': 'HTTPS_PROXY=' in src,
+            'tunnel stop is verified': 'function stop_warp' in src and 'still open after kill -9' in src,
+            'no session rotation': 'restart_warp_session' not in src and 'rotate_identity' not in src,
+            '429 is recorded, not rotated': 'upstream 429 body' in src and 'note_upstream' in src,
+            'chat probe is throttled': 'PROBE_CHAT_INTERVAL_SEC' in src,
+            'chat probe carries the local key': (
+                'function probe_chat' in src
+                and "'Authorization: Bearer ' . local_key()" in src
+            ),
         })
     elif "'warp-plus'" in src:
         CHECKS.update({
             'tunnel client is warp-plus': True,
             'socks5 listener bound': '--bind 127.0.0.1:' in src,
             'gateway uses socks5 proxy': 'socks5://127.0.0.1:' in src,
-            'HTTPS_PROXY is set': 'HTTPS_PROXY=' in src,
         })
+
+# C plan: opencode2api v1.5.2 is the anonymous gateway over the external usque
+# SOCKS5, and its tarball is unpacked by pure PHP (a PHP-only host may have no
+# tar and no phar).
+if 'opencode2api' in src:
+    CHECKS.update({
+        'gateway is opencode2api': ' -config ' in src and 'opencode2api' in src,
+        'tarball url is pinned': 'opencode2api_v1.5.2_linux_amd64.tar.gz' in src,
+        'tarball sha is pinned': 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744' in src,
+        'raw binary sha is pinned': '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e' in src,
+        'raw binary size is pinned': '13918392' in src,
+        'extractor is pure php': 'gzopen' in src and 'gzread' in src,
+        'extractor does not shell out': (
+            'exec(' not in src.split('function tar_extract_single')[1][:4000]
+        ) if 'function tar_extract_single' in src else False,
+        'extractor avoids phar': 'Phar::' not in src and 'phar://' not in src,
+        'anonymous only': "'anonymous' => true" in src,
+        'no zen keys': "'zen_keys' => []" in src,
+        'no go keys': "'go_keys' => []" in src,
+        'builtin warp is off': "'enabled' => false" in src,
+        'proxies is the usque socks5': 'socks5://127.0.0.1:' in src,
+        'anonymous upstream is /zen': (
+            "'anonymous' => setting('OPENCODE2API_ANON_UPSTREAM', 'https://opencode.ai/zen')" in src
+        ),
+        'free models only': "'free_only' => true" in src,
+        'retry is left to the gateway': "'max_attempts' => 3" in src,
+        'no zen-direct': 'zen-direct' not in src,
+        'healthz is local liveness': "'/healthz'" in src,
+        'health carries the panel fields': "$path === '/health'" in src and "'egress_ip6'" in src,
+        'v1 injects the local key': "'Authorization: Bearer ' . local_key()" in src,
+        'management keeps NODE_TOKEN auth': 'mgmt_authorized' in src,
+        'proxy env is cleared for the gateway': 'HTTPS_PROXY= HTTP_PROXY= ALL_PROXY=' in src,
+    })
 
 bad = 0
 for name, ok in CHECKS.items():

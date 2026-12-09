@@ -1,6 +1,6 @@
 <?php
 /**
- * zen-node on PHP-only hosting: WARP tunnel + zen-direct.
+ * zen-node on PHP-only hosting: usque MASQUE tunnel + opencode2api gateway.
  *
  * Upload as index.php. The first request downloads and starts everything; later
  * requests just check it is alive and stream through.
@@ -8,10 +8,17 @@
  *   index.php
  *     └─ boot (once, under a lock)
  *          ├─ usque       → SOCKS5 on 127.0.0.1:18080, traffic exits via WARP
- *          ├─ zen-direct  → gateway on 127.0.0.1:18081, HTTPS_PROXY = socks5
- *          └─ verify      → zen-direct /health egress_ip must differ from the
- *                           host address, otherwise the tunnel is not carrying
- *                           traffic and the node is reported as down
+ *          ├─ opencode2api→ anonymous gateway on 127.0.0.1:18081, proxies =
+ *                           socks5://127.0.0.1:18080 (no builtin WARP)
+ *          └─ verify      → the tunnel egress must differ from the host address,
+ *                           otherwise the node is reported as down
+ *
+ * C plan: opencode2api v1.5.2 runs anonymous (no Zen/Go keys) and sends free
+ * traffic through the external usque SOCKS5 listener. Its own WARP is disabled;
+ * 429s are recorded and left to opencode2api's retry loop -- this relay never
+ * rotates or resets a session. The only long-lived pieces are usque and
+ * opencode2api; PHP boots them on demand and treats a dead port as the trigger
+ * to restart them (the watchdog).
  *
  * Why MASQUE (usque) and not a WireGuard client:
  *
@@ -80,9 +87,40 @@ function expected_sha256(string $name): string
 {
     $pinned = [
         'usque' => 'a3ad4dce52cc33825fd8bfab520bb2a03f80891b69920819aa391d6a42c6bf10',
-        'zen-direct' => 'afc0385e1faca5814653b73205e67f5aaf246fd2478549c3b8a87d11c5e8ae8b',
     ];
     return setting(strtoupper(str_replace('-', '_', $name)) . '_SHA256', $pinned[$name] ?? '');
+}
+
+/**
+ * opencode2api v1.5.2 asset.
+ *
+ * A PHP-only host may have no tar and no phar, so the upstream tarball is
+ * unpacked by tar_extract_single() below: gzopen + 512-byte headers, one member
+ * written, raw sha checked. The tar sha guards the download; the raw sha guards
+ * what actually lands on disk. A raw mirror URL can skip the tarball entirely.
+ */
+const O2A_VERSION = 'v1.5.2';
+const O2A_TAR_MEMBER = 'opencode2api_v1.5.2_linux_amd64/opencode2api';
+const O2A_TAR_SHA256 = 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5b96c1744';
+const O2A_SHA256 = '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e';
+const O2A_SIZE = 13918392;
+
+function o2a_tar_url(): string
+{
+    return setting(
+        'OPENCODE2API_TARBALL_URL',
+        'https://github.com/jasonxu114514/opencode2api/releases/download/v1.5.2/opencode2api_v1.5.2_linux_amd64.tar.gz'
+    );
+}
+
+function o2a_raw_url(): string
+{
+    return setting('OPENCODE2API_URL', '');
+}
+
+function o2a_raw_sha(): string
+{
+    return strtolower(setting('OPENCODE2API_SHA256', O2A_SHA256));
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +228,7 @@ function fetch_asset(string $url, string $dest, string $wantSha): bool
  * Start a command detached and return its pid.
  *
  * "nohup VAR=1 prog" is not an assignment -- it tries to run a file named
- * "VAR=1", which is exactly how zen-direct failed to start the first time.
+ * "VAR=1", which is exactly how the gateway failed to start the first time.
  * Environment assignments must go through `env`.
  */
 function spawn(string $cmd, string $log): ?string
@@ -217,11 +255,10 @@ function kill_pid_file(string $file): void
 /**
  * Stop the tunnel and prove the port actually closed.
  *
- * kill_pid_file() only sends SIGTERM and forgets about it. restart_warp_session()
- * then called start_warp(), which returns immediately when the port is still
- * open -- so the "new session" was the old process, the egress never changed,
- * and the rotation loop spun on the same address. This waits for the port to
- * disappear and escalates to SIGKILL before giving up.
+ * kill_pid_file() only sends SIGTERM and forgets about it. A restart that runs
+ * too early then sees start_warp() return "already listening" for the old
+ * process, so this waits for the port to disappear and escalates to SIGKILL
+ * before giving up.
  */
 function stop_warp(float $budgetSec = 10.0): bool
 {
@@ -316,7 +353,7 @@ function listener_pids(int $port, string $needle): array
 function stop_gateway(float $budgetSec = 8.0): bool
 {
     $dir = state_dir();
-    $pidFile = $dir . '/zen-direct.pid';
+    $pidFile = $dir . '/opencode2api.pid';
     $port = zen_port();
     $pid = (int) trim((string) @file_get_contents($pidFile));
 
@@ -333,7 +370,7 @@ function stop_gateway(float $budgetSec = 8.0): bool
     }
 
     // The pid file is not authoritative: kill whatever actually owns the port.
-    foreach (listener_pids($port, 'zen-direct') as $p) {
+    foreach (listener_pids($port, 'opencode2api') as $p) {
         if ($p !== $pid) {
             zlog("stop_gateway: listener pid {$p} (pid file had {$pid})");
         }
@@ -352,15 +389,39 @@ function stop_gateway(float $budgetSec = 8.0): bool
     return !$stillUp;
 }
 
-/** A JSON reply from the gateway. */
-function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
-{
+/**
+ * One HTTP/1.0 request to the local gateway.
+ *
+ * Returns the status too, so callers can tell "answered 503 while booting" from
+ * "listener refused the connection" -- opencode2api's /healthz uses both.
+ */
+function gateway_http(
+    int $port,
+    string $path,
+    string $method = 'GET',
+    ?string $body = null,
+    array $headers = [],
+    float $timeout = 6.0
+): array {
+    $res = ['status' => 0, 'json' => null, 'body' => '', 'error' => ''];
     $fp = @fsockopen('127.0.0.1', $port, $e, $s, $timeout);
     if ($fp === false) {
-        return null;
+        $res['error'] = 'connect failed';
+        return $res;
     }
     stream_set_timeout($fp, (int) $timeout);
-    fwrite($fp, "GET {$path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    $hdrs = ["{$method} {$path} HTTP/1.0", 'Host: 127.0.0.1'];
+    foreach ($headers as $h) {
+        $hdrs[] = $h;
+    }
+    if ($body !== null) {
+        $hdrs[] = 'Content-Length: ' . strlen($body);
+    }
+    $hdrs[] = 'Connection: close';
+    @fwrite($fp, implode("\r\n", $hdrs) . "\r\n\r\n");
+    if ($body !== null && $body !== '') {
+        @fwrite($fp, $body);
+    }
     $raw = '';
     while (!feof($fp)) {
         $c = fread($fp, 8192);
@@ -372,15 +433,22 @@ function gateway_json(int $port, string $path, float $timeout = 6.0): ?array
     fclose($fp);
     $split = strpos($raw, "\r\n\r\n");
     if ($split === false) {
-        return null;
+        $res['error'] = 'no response headers';
+        return $res;
     }
-    $out = json_decode(substr($raw, $split + 4), true);
-    return is_array($out) ? $out : null;
+    if (preg_match('#^HTTP/\d(?:\.\d)?\s+(\d{3})#i', substr($raw, 0, $split), $m)) {
+        $res['status'] = (int) $m[1];
+    }
+    $text = substr($raw, $split + 4);
+    $res['body'] = $text;
+    $json = json_decode($text, true);
+    $res['json'] = is_array($json) ? $json : null;
+    return $res;
 }
 
 /**
  * Send a real request through a SOCKS5 listener and report the body.
- * socks5h lets the proxy resolve the name, which is the same path zen-direct
+ * socks5h lets the proxy resolve the name, which is the same path opencode2api
  * takes, so this tests the tunnel rather than the host's own resolver.
  */
 function socks_fetch(int $port, string $url, float $timeout = 15.0): array
@@ -466,6 +534,42 @@ function direct_ip(float $timeout = 12.0): string
     return is_string($body) ? trim($body) : '';
 }
 
+/**
+ * The address the usque tunnel exits as.
+ *
+ * opencode2api /healthz does not expose the exit, and the gateway only knows
+ * its SOCKS5 listener, so the honest source is a request sent through that same
+ * listener. Cached briefly: the panel polls /health often.
+ */
+function current_egress(bool $refresh = false): array
+{
+    $file = state_dir() . '/egress.json';
+    $ttl = max(5, (int) setting('EGRESS_CACHE_SEC', '30'));
+    if (!$refresh && @is_file($file)) {
+        $d = json_decode((string) @file_get_contents($file), true);
+        if (is_array($d) && isset($d['at']) && (time() - (int) $d['at']) < $ttl) {
+            return $d;
+        }
+    }
+    $ip = '';
+    $ip6 = '';
+    if (port_open(warp_port())) {
+        $v4 = socks_fetch(warp_port(), 'https://api.ipify.org', 8.0);
+        if (!empty($v4['ok'])) {
+            $ip = trim((string) $v4['body']);
+        }
+        $v6 = socks_fetch(warp_port(), 'https://api6.ipify.org', 8.0);
+        if (!empty($v6['ok'])) {
+            $ip6 = trim((string) $v6['body']);
+        }
+    }
+    $s = ['ip' => $ip, 'ip6' => $ip6, 'at' => time()];
+    if ($ip !== '' || $ip6 !== '') {
+        @file_put_contents($file, json_encode($s, JSON_UNESCAPED_SLASHES) . "\n");
+    }
+    return $s;
+}
+
 // ---------------------------------------------------------------------------
 // Assets
 // ---------------------------------------------------------------------------
@@ -491,7 +595,7 @@ function release_sums(bool $refresh = false): array
             'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
         ]);
         $text = @file_get_contents(asset_base() . '/sha256sums.txt', false, $ctx);
-        if (is_string($text) && $text !== '' && strpos($text, 'zen-direct') !== false) {
+        if (is_string($text) && $text !== '' && strpos($text, 'usque') !== false) {
             @file_put_contents($cache, $text);
         }
     }
@@ -614,10 +718,10 @@ function write_update_state(array $state): void
 }
 
 /**
- * Check the release for newer binaries, at most once per UPDATE_CHECK_SEC.
+ * Check the release for a newer usque, at most once per UPDATE_CHECK_SEC.
  *
- * Only the components that actually changed are stopped, so a zen-direct update
- * does not disturb the tunnel, and the next boot() starts the new file.
+ * Only the tunnel is released this way; opencode2api is pinned and verified on
+ * every boot. A replaced usque is stopped here so the next boot() starts it.
  */
 function maybe_update_binaries(bool $force = false): array
 {
@@ -631,7 +735,7 @@ function maybe_update_binaries(bool $force = false): array
     }
 
     $changed = [];
-    foreach (['usque', 'zen-direct'] as $name) {
+    foreach (['usque'] as $name) {
         $r = binary_sync($name, $force);
         if ($r['changed']) {
             $changed[] = $name;
@@ -645,32 +749,20 @@ function maybe_update_binaries(bool $force = false): array
     // stop can fail, and a host can start the binary outside PHP. If the file
     // is newer than the last successful boot, the listener is stale and has to
     // be restarted even though the checksum already matches the release.
-    $binPath = $dir . '/zen-direct';
+    $binPath = $dir . '/usque';
     $donePath = $dir . '/boot.done';
-    if (!in_array('zen-direct', $changed, true)
+    if (!in_array('usque', $changed, true)
         && @is_file($binPath) && @is_file($donePath)
         && @filemtime($binPath) > @filemtime($donePath)) {
-        $changed[] = 'zen-direct';
-        zlog('update: zen-direct on disk is newer than the running boot; restarting');
+        $changed[] = 'usque';
+        zlog('update: usque on disk is newer than the running boot; restarting');
     }
 
     $state['lastCheck'] = time();
     $state['lastChanged'] = $changed;
-    $state['expected'] = array_intersect_key(release_sums(), array_flip(['usque', 'zen-direct']));
+    $state['expected'] = array_intersect_key(release_sums(), array_flip(['usque']));
     write_update_state($state);
 
-    if (in_array('zen-direct', $changed, true)) {
-        // A new file on disk is not an update if the old process keeps serving.
-        if (stop_gateway()) {
-            @unlink($dir . '/boot.done');
-        } else {
-            $state['lastError'] = 'zen-direct did not stop; the new file is on disk '
-                . 'but the old process is still serving';
-            write_update_state($state);
-            $changed = array_values(array_diff($changed, ['zen-direct']));
-            zlog('update: ' . $state['lastError']);
-        }
-    }
     if (in_array('usque', $changed, true)) {
         if (stop_warp()) {
             @unlink($dir . '/boot.done');
@@ -689,7 +781,7 @@ function maybe_update_binaries(bool $force = false): array
 function binaries_state(): array
 {
     $out = [];
-    foreach (['zen-direct', 'usque'] as $name) {
+    foreach (['usque', 'opencode2api'] as $name) {
         $p = state_dir() . '/' . $name;
         $out[$name] = [
             'exists' => @is_file($p),
@@ -697,6 +789,8 @@ function binaries_state(): array
             'sha256' => @is_file($p) ? (string) @hash_file('sha256', $p) : '',
             'mtime' => @is_file($p) ? (int) @filemtime($p) : 0,
             'backup' => @is_file($p . '.bak'),
+            'expectedSize' => $name === 'opencode2api' ? O2A_SIZE : 0,
+            'expectedSha256' => $name === 'opencode2api' ? O2A_SHA256 : expected_sha256($name),
         ];
     }
     return $out;
@@ -713,6 +807,289 @@ function ensure_binary(string $name): string
     }
     @chmod($path, 0755);
     return $path;
+}
+
+// BEGIN tar_extract_single
+/**
+ * Extract one regular file from a .tar.gz using only zlib.
+ *
+ * No tar binary, no phar extension: read 512-byte headers from the gz stream, locate the
+ * exact member (ustar prefix + name), copy its bytes out, skip 512 padding.
+ * Returns true only when the member was found and written completely.
+ */
+function tar_extract_single(string $tgz, string $member, string $dest): bool
+{
+    $gz = @gzopen($tgz, 'rb');
+    if ($gz === false) {
+        return false;
+    }
+    $tmp = $dest . '.part';
+    @unlink($tmp);
+    $read = function (int $n) use ($gz): string {
+        $buf = '';
+        while ($n > 0) {
+            $chunk = gzread($gz, min(65536, $n));
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $buf .= $chunk;
+            $n -= strlen($chunk);
+        }
+        return $buf;
+    };
+    $longName = '';
+    $ok = false;
+    try {
+        while (!gzeof($gz)) {
+            $header = $read(512);
+            if (strlen($header) < 512) {
+                break;
+            }
+            if (trim(str_replace("\0", '', $header)) === '') {
+                break;
+            }
+            $name = rtrim(substr($header, 0, 100), "\0");
+            $sizeField = trim(substr($header, 124, 12), " \0");
+            $size = $sizeField === '' ? 0 : (int) octdec($sizeField);
+            $type = substr($header, 156, 1);
+            $prefix = rtrim(substr($header, 345, 155), "\0");
+            if ($type === 'L') {
+                $longName = rtrim($read($size), "\0");
+                $pad = (512 - ($size % 512)) % 512;
+                if ($pad > 0) {
+                    $read($pad);
+                }
+                continue;
+            }
+            if ($longName !== '') {
+                $name = $longName;
+                $prefix = '';
+                $longName = '';
+            }
+            $full = ($prefix !== '' ? $prefix . '/' : '') . $name;
+            $isFile = ($type === '0' || $type === "\0" || $type === '7');
+            if ($isFile && ($full === $member || $name === 'opencode2api')) {
+                $fp = @fopen($tmp, 'wb');
+                if ($fp === false) {
+                    break;
+                }
+                $left = $size;
+                $written = 0;
+                while ($left > 0) {
+                    $chunk = $read(min(65536, $left));
+                    if ($chunk === '') {
+                        break;
+                    }
+                    $n = fwrite($fp, $chunk);
+                    $written += $n === false ? 0 : $n;
+                    $left -= strlen($chunk);
+                }
+                fclose($fp);
+                $pad = (512 - ($size % 512)) % 512;
+                if ($pad > 0) {
+                    $read($pad);
+                }
+                $ok = ($left === 0 && $written === $size);
+                break;
+            }
+            $skip = $size + ((512 - ($size % 512)) % 512);
+            if ($skip > 0 && strlen($read($skip)) !== $skip) {
+                break;
+            }
+        }
+    } finally {
+        @gzclose($gz);
+    }
+    if ($ok && @rename($tmp, $dest)) {
+        return true;
+    }
+    @unlink($tmp);
+    return false;
+}
+// END tar_extract_single
+
+/** Download, unpack (pure PHP) and verify the pinned opencode2api binary. */
+function ensure_opencode2api(): string
+{
+    $dir = state_dir();
+    $bin = $dir . '/opencode2api';
+    $rawSha = o2a_raw_sha();
+
+    $verify = function (string $p) use ($rawSha): bool {
+        clearstatcache(true, $p);
+        if (!@is_file($p)) {
+            return false;
+        }
+        if ((int) @filesize($p) !== O2A_SIZE) {
+            return false;
+        }
+        return strtolower((string) @hash_file('sha256', $p)) === $rawSha;
+    };
+    if ($verify($bin)) {
+        @chmod($bin, 0755);
+        return $bin;
+    }
+
+    $tmp = $bin . '.new';
+    @unlink($tmp);
+    $rawUrl = o2a_raw_url();
+    if ($rawUrl !== '') {
+        if (!fetch_asset($rawUrl, $tmp, $rawSha)) {
+            @unlink($tmp);
+            throw new RuntimeException('could not fetch a valid opencode2api from ' . $rawUrl);
+        }
+    } else {
+        $tar = $dir . '/.opencode2api-' . getmypid() . '.tar.gz';
+        $tarSha = strtolower(setting('OPENCODE2API_TAR_SHA256', O2A_TAR_SHA256));
+        try {
+            if (!fetch_asset(o2a_tar_url(), $tar, $tarSha)) {
+                throw new RuntimeException('could not fetch a valid opencode2api tarball');
+            }
+            if (!tar_extract_single($tar, O2A_TAR_MEMBER, $tmp)) {
+                throw new RuntimeException('opencode2api binary not found in tarball');
+            }
+        } finally {
+            @unlink($tar);
+        }
+    }
+    if (!$verify($tmp)) {
+        @unlink($tmp);
+        throw new RuntimeException('opencode2api binary failed sha256/size verification');
+    }
+    if (@is_file($bin)) {
+        @copy($bin, $bin . '.bak');
+    }
+    if (!@rename($tmp, $bin)) {
+        @unlink($tmp);
+        throw new RuntimeException('could not install opencode2api');
+    }
+    @chmod($bin, 0755);
+    zlog('opencode2api ' . O2A_VERSION . ' installed (' . O2A_SIZE . ' bytes)');
+    return $bin;
+}
+
+/** Server key for the local gateway, persisted so /v1 can always inject it. */
+function local_key(): string
+{
+    static $key = '';
+    if ($key !== '') {
+        return $key;
+    }
+    $file = state_dir() . '/opencode2api.key';
+    if (@is_file($file)) {
+        $saved = trim((string) @file_get_contents($file));
+        if (preg_match('/^[A-Za-z0-9._-]{16,256}$/', $saved)) {
+            $key = $saved;
+            return $key;
+        }
+    }
+    $key = rtrim(strtr(base64_encode(random_bytes(24)), '+/', '-_'), '=');
+    @file_put_contents($file, $key . "\n");
+    @chmod($file, 0600);
+    zlog('generated an opencode2api server key');
+    return $key;
+}
+
+/**
+ * The C-plan config. Regenerated on every start so the invariants cannot drift:
+ * anonymous only, no Zen/Go keys, builtin WARP off, external usque SOCKS5, the
+ * keyless lane on the v1 /zen origin, no WebUI.
+ */
+function gateway_config(): array
+{
+    $dir = state_dir();
+    $zen = zen_port();
+    return [
+        'listen' => '127.0.0.1:' . $zen,
+        'server_keys' => [local_key()],
+        'zen_keys' => [],
+        'go_keys' => [],
+        'anonymous' => true,
+        'keys_direct' => false,
+        'warp' => [
+            'enabled' => false,
+            'proxy_fallback' => false,
+            'pool_size' => 2,
+            'stack' => 'ipv6',
+            'source_ipv6' => '',
+        ],
+        'proxies' => ['socks5://127.0.0.1:' . warp_port()],
+        'proxyfile' => '',
+        'upstream' => [
+            'zen' => 'https://opencode.ai/zen',
+            'go' => 'https://opencode.ai/zen/go',
+            'anonymous' => setting('OPENCODE2API_ANON_UPSTREAM', 'https://opencode.ai/zen'),
+            'prompt_environment' => new stdClass(),
+        ],
+        'retry' => [
+            'max_attempts' => 3,
+            'timeout_seconds' => 300,
+            'stream_resume_enabled' => false,
+            'stream_resume_max_attempts' => 1,
+            'stream_resume_timeout' => 60,
+        ],
+        'models' => [
+            'refresh_seconds' => 300,
+            'protocols' => new stdClass(),
+            'aliases' => new stdClass(),
+            'strip_free_suffix' => false,
+            'free_only' => true,
+            'active_probes' => false,
+        ],
+        'performance' => [
+            'max_idle_conns' => 2048,
+            'max_idle_conns_per_host' => 256,
+            'max_conns_per_host' => 0,
+            'idle_conn_timeout_seconds' => 120,
+            'connect_timeout_seconds' => 5,
+            'failure_cooldown_seconds' => 15,
+            'attempt_timeout_seconds' => 0,
+            'first_event_timeout_seconds' => 0,
+            'max_anonymous_exits' => 8,
+            'free_tier_block_seconds' => 60,
+        ],
+        'logging' => [
+            'level' => 'info',
+            'ring_size' => 2000,
+            'file_path' => $dir . '/opencode2api.log',
+            'dump_request_bodies' => false,
+        ],
+        'webui' => [
+            'enabled' => false,
+            'listen' => '127.0.0.1:' . ($zen + 1),
+            'username' => 'admin',
+            'password' => '',
+            'session_ttl_minutes' => 60,
+        ],
+        'prefer' => 'zen',
+        'reasoning' => [
+            'effort' => 'high',
+            'effort_by_model' => new stdClass(),
+        ],
+        'rotation' => [
+            'sota' => [
+                'alias' => 'sota',
+                'order' => ['deepseek-v4.1-flash', 'glm-5.3', 'grok-4.6', 'kimi-k3', 'qwen3.8-max'],
+            ],
+            'sweet' => ['alias' => 'sweet', 'order' => []],
+            'first_output_seconds' => 30,
+        ],
+    ];
+}
+
+/** Write the validated config plus an untouched copy as evidence. */
+function prepare_gateway_config(): string
+{
+    $body = json_encode(
+        gateway_config(),
+        JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+    ) . "\n";
+    $cfg = state_dir() . '/opencode2api.json';
+    @file_put_contents($cfg, $body);
+    @chmod($cfg, 0600);
+    @file_put_contents(state_dir() . '/opencode2api.requested.json', $body);
+    @chmod(state_dir() . '/opencode2api.requested.json', 0600);
+    return $cfg;
 }
 
 // ---------------------------------------------------------------------------
@@ -872,7 +1249,7 @@ function start_warp(): array
 }
 
 // ---------------------------------------------------------------------------
-// zen-direct, pointed at the tunnel
+// opencode2api, pointed at the tunnel
 // ---------------------------------------------------------------------------
 
 function start_gateway(): array
@@ -888,51 +1265,56 @@ function start_gateway(): array
     }
 
     try {
-        $bin = ensure_binary('zen-direct');
+        $bin = ensure_opencode2api();
     } catch (Throwable $e) {
         $res['reason'] = $e->getMessage();
         return $res;
     }
+    $cfg = prepare_gateway_config();
 
-    // Go honours socks5:// in HTTPS_PROXY (net/http supports the socks5 and
-    // socks5h schemes), and zen-direct reads these through ProxyFromEnvironment.
-    $proxy = 'socks5://127.0.0.1:' . warp_port();
+    // Strip any proxy the host injected: the gateway must reach 127.0.0.1
+    // directly and route upstream traffic only through its own `proxies`
+    // entry. Empty assignments beat `env -u` on hosts with a minimal env.
     $env = 'HOME=' . escapeshellarg($dir)
         . ' TMPDIR=' . escapeshellarg($dir . '/tmp')
-        . ' PORT=' . $port
-        . ' LOG_DIR=' . escapeshellarg($dir)
-        . ' SHIM_SESSION_FILE=' . escapeshellarg($dir . '/shim_sessions.json')
-        . ' DIRECT_DIAG=1 DIRECT_DEBUG=0'
-        . ' DIRECT_CONCURRENCY=' . max(1, (int) setting('DIRECT_CONCURRENCY', '8'))
-        . ' DIRECT_FREELIMIT_COOLDOWN=0 DIRECT_FRESH_PER_TURN=0'
-        . ' DIRECT_SIDECAR=off ZEN_TLS=bun'
-        . ' HTTPS_PROXY=' . $proxy
-        . ' HTTP_PROXY=' . $proxy
-        . ' https_proxy=' . $proxy
-        . ' http_proxy=' . $proxy
+        . ' HTTPS_PROXY= HTTP_PROXY= ALL_PROXY='
+        . ' https_proxy= http_proxy= all_proxy='
         . ' NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost';
 
-    $pid = spawn($env . ' ' . escapeshellarg($bin), $dir . '/zen-direct.log');
+    $pid = spawn(
+        $env . ' ' . escapeshellarg($bin) . ' -config ' . escapeshellarg($cfg),
+        $dir . '/opencode2api.stdout.log'
+    );
     if ($pid === null) {
-        $res['reason'] = 'could not spawn zen-direct';
+        $res['reason'] = 'could not spawn opencode2api';
         return $res;
     }
-    @file_put_contents($dir . '/zen-direct.pid', $pid . "\n");
+    @file_put_contents($dir . '/opencode2api.pid', $pid . "\n");
     $res['pid'] = (int) $pid;
-    zlog("zen-direct pid {$pid} via {$proxy}");
+    zlog('opencode2api pid ' . $pid . ' proxies=socks5://127.0.0.1:' . warp_port());
 
-    if (!wait_port($port, 200, 250000)) {
-        $res['reason'] = "zen-direct (pid {$pid}) never listened on {$port}; see /log";
+    if (!wait_port($port, 240, 250000)) {
+        $res['reason'] = "opencode2api (pid {$pid}) never listened on {$port}; see /log";
         return $res;
     }
-    // Trust the listener, not the spawn: a concurrent or failed spawn can leave
-    // the pid file pointing at a process that already exited.
-    $real = listener_pids($port, 'zen-direct');
-    if ($real && (int) $real[0] !== (int) $pid) {
-        @file_put_contents($dir . '/zen-direct.pid', $real[0] . "\n");
-        zlog("zen-direct pid corrected {$pid} -> {$real[0]}");
+    // A listener is not readiness: wait for /healthz to say it is ready.
+    $deadline = microtime(true) + 120.0;
+    $last = 'no /healthz reply';
+    while (microtime(true) < $deadline) {
+        $h = gateway_http($port, '/healthz', 'GET', null, [], 4.0);
+        $last = 'http ' . $h['status'] . ' ' . substr($h['body'], 0, 120);
+        if ($h['status'] === 200 && is_array($h['json'])) {
+            $ready = !isset($h['json']['ready']) || $h['json']['ready'] !== false;
+            if ($ready) {
+                @file_put_contents($dir . '/run-id', bin2hex(random_bytes(8)) . "\n");
+                zlog('opencode2api /healthz ready');
+                $res['ok'] = true;
+                return $res;
+            }
+        }
+        usleep(1000000);
     }
-    $res['ok'] = true;
+    $res['reason'] = "opencode2api never became ready: {$last}";
     return $res;
 }
 
@@ -941,43 +1323,41 @@ function start_gateway(): array
  *
  * A listening SOCKS port proves nothing: usque opens its listener while the
  * MASQUE session is still being established, and a broken tunnel then sends
- * traffic out on the host address. zen-direct /health reports the address it
- * actually reached the API from, so comparing that with the host address is the
- * only honest check.
+ * traffic out on the host address. Compare the egress observed through the
+ * SOCKS5 listener with the host address -- the only honest check.
  */
 function verify_tunnel(int $zenPort, float $budgetSec = 25.0): array
 {
-    $res = ['ok' => false, 'ip' => '', 'hostIp' => '', 'reason' => ''];
+    $res = ['ok' => false, 'ip' => '', 'ip6' => '', 'hostIp' => '', 'reason' => ''];
     $hostIp = direct_ip();
     $res['hostIp'] = $hostIp;
 
     $deadline = microtime(true) + $budgetSec;
     $lastIp = '';
     while (microtime(true) < $deadline) {
-        $health = gateway_json($zenPort, '/health', 8.0);
-        if (is_array($health) && !empty($health['egress_ip'])) {
-            $lastIp = (string) $health['egress_ip'];
+        $eg = current_egress(true);
+        $lastIp = (string) ($eg['ip'] ?? '');
+        if ($lastIp !== '') {
             if ($hostIp === '') {
-                // Cannot compare: accept the gateway's own report.
                 $res['ok'] = true;
                 $res['ip'] = $lastIp;
+                $res['ip6'] = (string) ($eg['ip6'] ?? '');
                 $res['reason'] = 'host address unavailable for comparison';
                 return $res;
             }
             if ($lastIp !== $hostIp) {
                 $res['ok'] = true;
                 $res['ip'] = $lastIp;
+                $res['ip6'] = (string) ($eg['ip6'] ?? '');
                 return $res;
             }
-            // Same address as the host: give the handshake a moment to finish
-            // before calling it a leak.
         }
         usleep(500000);
     }
 
     $res['ip'] = $lastIp;
     if ($lastIp === '') {
-        $res['reason'] = 'zen-direct did not report an egress address within '
+        $res['reason'] = 'no egress address observed through the tunnel within '
             . (int) $budgetSec . 's';
     } elseif ($lastIp === $hostIp) {
         $res['reason'] = "tunnel is not carrying traffic: egress is {$lastIp}, "
@@ -1005,8 +1385,9 @@ function boot(bool $forceUpdate = false): array
     }
 
     try {
-        // Pick up a newer binary before starting anything. Only the components
-        // that changed were stopped, so the other one stays up across an update.
+        // Pick up a newer usque before starting anything; the tunnel that
+        // changed was stopped, so the rest stays up across an update.
+        // opencode2api is pinned and verified per boot, never auto-updated.
         $upd = maybe_update_binaries($forceUpdate);
         $changed = $upd['changed'] ?? [];
 
@@ -1022,7 +1403,7 @@ function boot(bool $forceUpdate = false): array
         }
 
         $gw = start_gateway();
-        if (!$gw['ok'] && restore_backup('zen-direct')) {
+        if (!$gw['ok'] && restore_backup('opencode2api')) {
             $gw = start_gateway();
         }
         if (!$gw['ok']) {
@@ -1032,17 +1413,18 @@ function boot(bool $forceUpdate = false): array
         $verify = verify_tunnel(zen_port());
         if (!$verify['ok']) {
             // A node that leaks the host address must not look healthy, so tear
-            // the gateway down and report the failure. If this boot installed a
-            // new binary, put the previous one back -- a release that cannot
-            // carry traffic must not strand the node until the container resets.
-            if (restore_backup('zen-direct')) {
-                zlog('verify failed after update; retrying with the previous zen-direct');
+            // the gateway down and report the failure. If a new opencode2api was
+            // installed, put the previous one back -- a release that cannot carry
+            // traffic must not strand the node until the container resets.
+            if (restore_backup('opencode2api')) {
+                zlog('verify failed; retrying with the previous opencode2api');
+                stop_gateway();
                 if (start_gateway()['ok']) {
                     $verify = verify_tunnel(zen_port());
                 }
             }
             if (!$verify['ok']) {
-                kill_pid_file($dir . '/zen-direct.pid');
+                kill_pid_file($dir . '/opencode2api.pid');
                 zlog('verify failed: ' . $verify['reason']);
                 return ['ok' => false, 'stage' => 'verify', 'reason' => $verify['reason'], 'updated' => $changed];
             }
@@ -1054,6 +1436,7 @@ function boot(bool $forceUpdate = false): array
             'ok' => true,
             'stage' => 'ready',
             'egress' => $verify['ip'],
+            'egress6' => $verify['ip6'] ?? '',
             'hostIp' => $verify['hostIp'],
             'updated' => $changed,
         ];
@@ -1167,48 +1550,95 @@ function boot_async(): void
     boot();
 }
 
+/** Stable id for this node, regenerated whenever the gateway starts. */
+function node_run_id(): string
+{
+    $f = state_dir() . '/run-id';
+    $id = @is_file($f) ? trim((string) @file_get_contents($f)) : '';
+    if ($id === '') {
+        $id = bin2hex(random_bytes(8));
+        @file_put_contents($f, $id . "\n");
+    }
+    return $id;
+}
+
+function uptime_sec(): int
+{
+    $f = state_dir() . '/boot.done';
+    $t = @is_file($f) ? (int) @filemtime($f) : 0;
+    return $t > 0 ? max(0, time() - $t) : 0;
+}
+
 // The panel probes GET /health and requires a 200 JSON body with run_id or
-// egress_ip (internal/nodes/probe.go). Other templates answer this from the
-// gateway, so this proxies zen-direct's own /health verbatim -- its fields are
-// exactly the panel's healthPayload.
+// egress_ip (internal/nodes/probe.go). opencode2api only has /healthz, so the
+// panel payload is synthesized: readiness/version from the gateway, the exit
+// from the usque SOCKS5 listener, and the last chat probe.
 if ($path === '/health') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
 
     $gwUp = port_open($zenPort);
     $warpUp = port_open($warpPort);
-    $health = $gwUp ? gateway_json($zenPort, '/health', 8.0) : null;
+    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+    $gwJson = is_array($h) && is_array($h['json']) ? $h['json'] : null;
+    $gwReady = $gwJson !== null && $h['status'] === 200
+        && (!isset($gwJson['ready']) || $gwJson['ready'] !== false);
+    $probe = read_probe_state();
 
-    if (!is_array($health)) {
+    if (!$gwReady || !$warpUp) {
         http_response_code(503);
         echo json_encode([
-            'status' => 'down',
-            'gateway' => $gwUp ? 'up' : 'down',
-            'warp' => $warpUp ? 'up' : 'down',
-            'run_id' => '',
-            'egress_ip' => '',
+            'ok' => false,
+            'status' => !$gwReady ? 'down' : 'tunnel-down',
+            'ready' => false,
+            'run_id' => node_run_id(),
+            'egress_ip' => null,
+            'egress_ip6' => null,
+            'gateway' => [
+                'name' => 'opencode2api',
+                'version' => $gwJson['version'] ?? O2A_VERSION,
+                'ready' => $gwReady,
+                'warp' => false,
+            ],
+            'probe' => $probe ?: null,
+            'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.10.3-o2a'),
+            'stats' => ['up429' => (int) ($probe['up429'] ?? 0)],
         ], JSON_UNESCAPED_SLASHES);
         // A container reset leaves nothing running and no request necessarily
-        // arrives; the panel's probe is then the only trigger, so start it after
-        // the reply has been sent.
+        // arrives; the panel's probe is then the only trigger.
         boot_async();
         return;
     }
 
-    if (!$warpUp) {
-        // The gateway is alive but the tunnel is not, so this node cannot serve.
-        // Reporting 200 here would show a healthy node that fails every call.
-        http_response_code(503);
-        $health['status'] = 'tunnel-down';
-        echo json_encode($health, JSON_UNESCAPED_SLASHES);
-        boot_async();
-        return;
-    }
-
-    echo json_encode($health, JSON_UNESCAPED_SLASHES);
+    $eg = current_egress();
+    $keys = is_array($gwJson['keys'] ?? null) ? $gwJson['keys'] : [];
+    echo json_encode([
+        'ok' => true,
+        'status' => 'running',
+        'ready' => true,
+        'run_id' => node_run_id(),
+        'egress_ip' => ($eg['ip'] ?? '') !== '' ? $eg['ip'] : null,
+        'egress_ip6' => ($eg['ip6'] ?? '') !== '' ? $eg['ip6'] : null,
+        'gateway' => [
+            'name' => 'opencode2api',
+            'version' => $gwJson['version'] ?? O2A_VERSION,
+            'ready' => true,
+            'warp' => false,
+            'anonymous' => (bool) ($keys['anonymous'] ?? true),
+            'zen_keys' => (int) ($keys['zen'] ?? 0),
+            'go_keys' => (int) ($keys['go'] ?? 0),
+            'models' => $gwJson['models'] ?? null,
+        ],
+        'probe' => $probe ?: null,
+        'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
+        'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.10.3-o2a'),
+        'uptime_sec' => uptime_sec(),
+        'stats' => ['up429' => (int) ($probe['up429'] ?? 0)],
+    ], JSON_UNESCAPED_SLASHES);
     // The panel probes this endpoint, which makes it the natural timer for the
-    // quota check: the reply is sent first, the probe runs afterwards.
-    quota_heartbeat();
+    // chat probe: the reply is sent first, the probe runs afterwards.
+    probe_heartbeat();
     return;
 }
 
@@ -1238,33 +1668,41 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
             'kind' => 'zen-node',
             'nodeId' => setting('NODE_ID', 'php-usque-1'),
             'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
-            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.10.3-o2a'),
             'publicUrl' => public_url(),
-            'capabilities' => ['start', 'stop', 'restart', 'rotate', 'logs'],
+            'capabilities' => ['start', 'stop', 'restart', 'logs'],
             'healthPath' => '/health',
             'dataPath' => '/v1',
-            'engine' => 'usque-masque',
+            'engine' => 'opencode2api',
         ]);
         return;
     }
 
     if ($action === 'status') {
-        $health = port_open($zenPort) ? gateway_json($zenPort, '/health', 8.0) : null;
+        $gwUp = port_open($zenPort);
+        $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+        $gwJson = is_array($h) && is_array($h['json']) ? $h['json'] : null;
+        $eg = current_egress();
         mgmt_json(200, [
             'nodeId' => setting('NODE_ID', 'php-usque-1'),
             'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
-            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
-            'phase' => (port_open($zenPort) && port_open($warpPort)) ? 'running' : 'down',
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.10.3-o2a'),
+            'phase' => ($gwUp && port_open($warpPort)) ? 'running' : 'down',
             'alive' => [
-                'gateway' => port_open($zenPort),
+                'gateway' => $gwUp,
                 'warp' => port_open($warpPort),
             ],
             'egress' => [
-                'ip' => is_array($health) ? ($health['egress_ip'] ?? '') : '',
+                'ip' => $eg['ip'] ?? '',
+                'ip6' => $eg['ip6'] ?? '',
                 'hostIp' => direct_ip(),
             ],
-            'rotations' => read_rotate_state(),
-            'health' => $health,
+            'gateway' => $gwJson ? [
+                'version' => $gwJson['version'] ?? O2A_VERSION,
+                'ready' => $gwJson['ready'] ?? null,
+                'keys' => $gwJson['keys'] ?? null,
+            ] : null,
+            'probe' => read_probe_state(),
         ]);
         return;
     }
@@ -1273,7 +1711,7 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
         $lines = max(1, min(2000, (int) ($_GET['tail'] ?? 200)));
         $dir = state_dir();
         $out = '';
-        foreach (['php-node.log', 'warp.log', 'zen-direct.log'] as $f) {
+        foreach (['php-node.log', 'warp.log', 'opencode2api.log', 'opencode2api.stdout.log'] as $f) {
             $out .= "===== {$f} =====\n";
             $tail = tail_file($dir . '/' . $f, $lines);
             $out .= ($tail ? implode("\n", $tail) : '(missing)') . "\n\n";
@@ -1286,7 +1724,7 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
 
     if ($method === 'POST' && $action === 'restart') {
         $dir = state_dir();
-        kill_pid_file($dir . '/zen-direct.pid');
+        kill_pid_file($dir . '/opencode2api.pid');
         kill_pid_file($dir . '/warp.pid');
         @unlink($dir . '/boot.done');
         usleep(600000);
@@ -1301,24 +1739,10 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
 
     if ($method === 'POST' && $action === 'stop') {
         $dir = state_dir();
-        kill_pid_file($dir . '/zen-direct.pid');
+        kill_pid_file($dir . '/opencode2api.pid');
         kill_pid_file($dir . '/warp.pid');
         @unlink($dir . '/boot.done');
         mgmt_json(200, ['ok' => true, 'phase' => 'stopped']);
-        return;
-    }
-
-    if ($method === 'POST' && $action === 'rotate') {
-        $mode = (string) ($_GET['mode'] ?? 'auto');
-        if ($mode === 'session') {
-            $r = restart_warp_session();
-            mgmt_json(200, ['ok' => $r['ok'], 'stage' => 'session', 'ip' => warp_tunnel_ip()]);
-        } elseif ($mode === 'identity') {
-            $r = rotate_identity('panel request', true);
-            mgmt_json(200, ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => warp_tunnel_ip()]);
-        } else {
-            mgmt_json(200, handle_429());
-        }
         return;
     }
 
@@ -1332,15 +1756,21 @@ if ($path === '/healthz') {
     $gwUp = port_open($zenPort);
     $warpUp = port_open($warpPort);
     // Healthy means both hops are alive. Reporting ok on the gateway alone hid a
-    // dead tunnel: zen-direct stays up, every request through a dead proxy fails,
-    // and nothing ever restarts usque.
+    // dead tunnel: opencode2api stays up, every request through a dead proxy
+    // fails, and nothing ever restarts usque.
+    $ok = $gwUp && $warpUp;
     echo json_encode([
-        'ok' => $gwUp && $warpUp,
+        'ok' => $ok,
         'role' => 'php-node',
+        'engine' => 'opencode2api',
         'gateway' => $gwUp ? 'up' : 'down',
         'warp' => $warpUp ? 'up' : 'down',
     ], JSON_UNESCAPED_SLASHES);
-    quota_heartbeat();
+    if (!$ok) {
+        boot_async();
+    } else {
+        probe_heartbeat();
+    }
     return;
 }
 
@@ -1348,8 +1778,10 @@ if ($path === '/status') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
     $dir = state_dir();
-    $health = port_open($zenPort) ? gateway_json($zenPort, '/health') : null;
-    $egressIp = is_array($health) && !empty($health['egress_ip']) ? $health['egress_ip'] : '';
+    $gwUp = port_open($zenPort);
+    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+    $health = is_array($h) ? ($h['json'] ?? null) : null;
+    $eg = current_egress();
     $hostIp = direct_ip();
 
     echo json_encode([
@@ -1357,7 +1789,7 @@ if ($path === '/status') {
         'can_spawn' => can_spawn(),
         'ports' => ['zen' => $zenPort, 'warp' => $warpPort],
         'alive' => [
-            'gateway' => port_open($zenPort),
+            'gateway' => $gwUp,
             'warp' => port_open($warpPort),
         ],
         'warp' => [
@@ -1366,19 +1798,29 @@ if ($path === '/status') {
             'config' => usque_config_file(),
             'registered' => @is_file(usque_config_file()),
         ],
-        'egress' => [
-            'ip' => $egressIp,
-            'hostIp' => $hostIp,
-            'leaking' => ($egressIp !== '' && $hostIp !== '' && $egressIp === $hostIp),
+        'gateway' => [
+            'name' => 'opencode2api',
+            'version' => is_array($health) ? ($health['version'] ?? O2A_VERSION) : O2A_VERSION,
+            'ready' => is_array($health) ? ($health['ready'] ?? null) : null,
+            'anonymous' => is_array($health) ? ($health['keys']['anonymous'] ?? null) : null,
+            'zen_keys' => is_array($health) ? ($health['keys']['zen'] ?? null) : null,
+            'go_keys' => is_array($health) ? ($health['keys']['go'] ?? null) : null,
+            'proxies' => is_array($health) ? ($health['proxies'] ?? null) : null,
+            'warp' => is_array($health) ? ($health['warp'] ?? null) : null,
         ],
-        'rotations' => read_rotate_state(),
-        'quota' => read_quota_state(),
+        'egress' => [
+            'ip' => $eg['ip'] ?? '',
+            'ip6' => $eg['ip6'] ?? '',
+            'hostIp' => $hostIp,
+            'leaking' => (($eg['ip'] ?? '') !== '' && $hostIp !== '' && $eg['ip'] === $hostIp),
+        ],
+        'probe' => read_probe_state(),
         'binaries' => binaries_state(),
         'update' => read_update_state(),
         'mgmt' => [
             'manifest' => '/_zen/node/v1/manifest',
             'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
-            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.02.1'),
+            'version' => setting('PANEL_TEMPLATE_VERSION', '2026.12.10.3-o2a'),
             'nodeId' => setting('NODE_ID', 'php-usque-1'),
             'tokenFromEnv' => setting('NODE_TOKEN', '') !== '',
             // Shown so it can be pasted into the panel. Set NODE_TOKEN (or
@@ -1387,15 +1829,15 @@ if ($path === '/status') {
         ],
         'stateDir' => $dir,
         'files' => [
-            'zen-direct' => @is_file($dir . '/zen-direct'),
+            'opencode2api' => @is_file($dir . '/opencode2api'),
             'usque' => @is_file($dir . '/usque'),
         ],
         'booted' => @is_file($dir . '/boot.done'),
         'health' => $health,
     ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
     // Health checks are the only periodic traffic a per-request runtime gets, so
-    // they are also where a stale quota probe is refreshed.
-    quota_heartbeat();
+    // they are also where a stale chat probe is refreshed.
+    probe_heartbeat();
     return;
 }
 
@@ -1441,61 +1883,6 @@ if ($path === '/net') {
     return;
 }
 
-if ($path === '/rotate') {
-    header('content-type: application/json; charset=utf-8');
-    header('cache-control: no-store');
-
-    // POST only, so a stray browser hit or a crawler cannot spend registrations.
-    if ($method !== 'POST') {
-        http_response_code(405);
-        header('allow: POST');
-        echo json_encode(['error' => 'use POST to rotate the WARP identity']);
-        return;
-    }
-    // Optional key. When ROTATE_KEY is set, it is required; when it is empty the
-    // endpoint stays open, which matches /v1 being open today. Set the env var to
-    // lock it down.
-    $key = setting('ROTATE_KEY', '');
-    if ($key !== '') {
-        $given = (string) ($_GET['key'] ?? '');
-        if (!hash_equals($key, $given)) {
-            http_response_code(403);
-            echo json_encode(['error' => 'bad or missing key']);
-            return;
-        }
-    }
-
-    $before = warp_tunnel_ip();
-
-    $t0 = microtime(true);
-    $mode = (string) ($_GET['mode'] ?? 'identity');
-    if ($mode === 'session') {
-        $r = restart_warp_session();
-        $result = ['ok' => $r['ok'], 'stage' => 'session', 'reason' => $r['reason'] ?? ''];
-    } elseif ($mode === 'auto') {
-        $result = handle_429();
-    } else {
-        $r = rotate_identity('manual', true);
-        $result = ['ok' => $r['ok'], 'stage' => 'identity', 'reason' => $r['reason'] ?? ''];
-    }
-    $elapsed = round(microtime(true) - $t0, 1);
-    // The new session takes a while to carry traffic; report the address it ends
-    // up using rather than the one that happened to answer first.
-    $after = wait_egress_change($before, 20.0);
-
-    echo json_encode([
-        'ok' => $result['ok'],
-        'stage' => $result['stage'] ?? '',
-        'reason' => $result['reason'] ?? '',
-        'beforeIp' => $before,
-        'afterIp' => $after,
-        'changed' => ($before !== '' && $after !== '' && $before !== $after),
-        'elapsedSec' => $elapsed,
-        'rotations' => read_rotate_state(),
-    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
-    return;
-}
-
 if ($path === '/reload') {
     header('content-type: application/json; charset=utf-8');
     header('cache-control: no-store');
@@ -1523,7 +1910,7 @@ if ($path === '/reload') {
 if ($path === '/log') {
     header('content-type: text/plain; charset=utf-8');
     $dir = state_dir();
-    foreach (['php-node.log', 'warp.log', 'zen-direct.log'] as $f) {
+    foreach (['php-node.log', 'warp.log', 'opencode2api.log', 'opencode2api.stdout.log'] as $f) {
         echo "===== {$f} =====\n";
         $p = $dir . '/' . $f;
         if (!@is_file($p)) {
@@ -1543,240 +1930,30 @@ if ($path === '/log') {
     return;
 }
 
-/**
- * Restart the tunnel without touching the WARP identity.
- *
- * usque drops its MASQUE session when idle and reconnects on demand, and a new
- * session is routinely assigned a different Cloudflare egress address. So the
- * cheap answer to a spent egress is to cycle the process, not to register a new
- * account: one local restart, no call to the registration endpoint.
- */
-function restart_warp_session(): array
-{
-    if (!stop_warp()) {
-        return ['ok' => false, 'reason' => 'the old usque process would not exit, '
-            . 'so a new session cannot be started'];
-    }
-    usleep(300000);
-    // start_warp() sees the existing config and skips registration.
-    return start_warp();
-}
-
-/**
- * Replace the WARP identity itself.
- *
- * Kept as the second stage: it costs a registration round trip, which is rate
- * limited, so it is only worth doing when a session restart did not produce a
- * different address or the same egress keeps returning 429.
- *
- * Callers that already hold rotate.lock must use rotate_identity_unlocked():
- * flock is per file description, so taking it twice from one request would
- * fail and silently skip the rotation.
- */
-function rotate_identity(string $reason, bool $ignoreCooldown = false): array
-{
-    $lock = @fopen(state_dir() . '/rotate.lock', 'c');
-    if ($lock === false) {
-        return ['ok' => false, 'reason' => 'no lock file'];
-    }
-    if (!flock($lock, LOCK_EX | LOCK_NB)) {
-        return ['ok' => false, 'reason' => 'another request is already rotating'];
-    }
-    try {
-        return rotate_identity_unlocked($reason, $ignoreCooldown);
-    } finally {
-        flock($lock, LOCK_UN);
-        fclose($lock);
-    }
-}
-
-function rotate_identity_unlocked(string $reason, bool $ignoreCooldown = false): array
-{
-    $dir = state_dir();
-    // Registration plus a cold boot can outlast a default script timeout, and a
-    // worker killed halfway leaves the node with no config and no tunnel.
-    @set_time_limit(0);
-    @ignore_user_abort(true);
-
-    $state = read_rotate_state();
-    // Guard against a tight loop: if registration itself starts failing with
-    // 429 we would otherwise hammer the endpoint on every request. A manual
-    // trigger skips this, because it exists precisely to test the mechanism.
-    $now = time();
-    $cooldown = max(0, (int) setting('ROTATE_COOLDOWN_SEC', '15'));
-    if (!$ignoreCooldown
-        && !empty($state['lastAt'])
-        && ($now - (int) $state['lastAt']) < $cooldown) {
-        return ['ok' => false, 'reason' => 'cooling down after the last rotation'];
-    }
-
-    zlog('rotating WARP identity: ' . $reason);
-    // Stop and confirm both ports are gone. Starting a replacement while the old
-    // process still holds the port silently reuses it, which is how a rotation
-    // can report success while keeping the same egress.
-    $before = warp_tunnel_ip(8.0);
-    stop_gateway();
-    $tunnelStopped = stop_warp();
-    @unlink(usque_config_file());
-    @unlink($dir . '/boot.done');
-    usleep(300000);
-
-    $state['count'] = (int) ($state['count'] ?? 0) + 1;
-    $state['identityCount'] = (int) ($state['identityCount'] ?? 0) + 1;
-    $state['lastAt'] = $now;
-    $state['lastReason'] = $reason;
-    $state['lastFromIp'] = $before;
-    write_rotate_state($state);
-
-    if (!$tunnelStopped) {
-        $state['lastError'] = 'the old tunnel process would not exit';
-        write_rotate_state($state);
-        return ['ok' => false, 'reason' => $state['lastError']];
-    }
-
-    $b = boot();
-    // The new identity is only visible once its MASQUE session carries traffic.
-    $ip = wait_egress_change($before, 20.0);
-    if ($ip !== '') {
-        $state['lastIp'] = $ip;
-        $state['ipChanged'] = ($before !== '' && $ip !== $before);
-        write_rotate_state($state);
-    }
-    zlog('identity rotation ' . ($b['ok'] ? 'complete: ' . $ip : 'failed: ' . ($b['reason'] ?? '')));
-    return $b;
-}
-
-/** The address the tunnel itself currently exits as, read from the SOCKS side. */
-function warp_tunnel_ip(float $timeout = 10.0): string
-{
-    if (!port_open(warp_port())) {
-        return '';
-    }
-    $p = socks_probe(warp_port(), $timeout);
-    if (!empty($p['ok']) && !empty($p['ip'])) {
-        return (string) $p['ip'];
-    }
-    return '';
-}
-
-/**
- * Wait for the tunnel egress to become something other than $before.
- *
- * A restarted usque opens its SOCKS port immediately but the new MASQUE session
- * takes a while to carry traffic, and the egress address only changes once that
- * session is the one being used. Probing straight after the restart therefore
- * reads the old address and wrongly concludes the rotation did nothing -- which
- * is exactly what made the 429 path escalate on every pass.
- */
-function wait_egress_change(string $before, float $budgetSec = 20.0): string
-{
-    $deadline = microtime(true) + $budgetSec;
-    $last = '';
-    while (microtime(true) < $deadline) {
-        $ip = warp_tunnel_ip(8.0);
-        if ($ip !== '') {
-            $last = $ip;
-            if ($before === '' || $ip !== $before) {
-                return $ip;
-            }
-        }
-        usleep(1500000);
-    }
-    return $last;
-}
-
-/**
- * Recover from a 429.
- *
- * Stage one cycles the MASQUE session, which usually gets a new egress address
- * for free. Stage two, only when the first did not change the address or when
- * the previous 429 already triggered a session cycle, replaces the identity.
- */
-function handle_429(): array
-{
-    $dir = state_dir();
-    $lock = @fopen($dir . '/rotate.lock', 'c');
-    if ($lock === false) {
-        return ['ok' => false, 'reason' => 'no lock file'];
-    }
-    if (!flock($lock, LOCK_EX | LOCK_NB)) {
-        return ['ok' => false, 'reason' => 'another request is already rotating'];
-    }
-
-    try {
-        @set_time_limit(0);
-        @ignore_user_abort(true);
-        $state = read_rotate_state();
-        $streak = (int) ($state['consecutive429'] ?? 0) + 1;
-        $state['consecutive429'] = $streak;
-        $state['lastReason'] = '429';
-        // lastAt is owned by the rotation itself. Setting it here made the very
-        // next rotate_identity_unlocked() trip its own cooldown, because the
-        // elapsed time was zero -- the identity stage never ran.
-        write_rotate_state($state);
-
-        $before = warp_tunnel_ip();
-        $state['lastFromIp'] = $before;
-
-        if ($streak >= 2) {
-            // The previous 429 already cycled the session and it did not help.
-            $state['stage'] = 'identity';
-            write_rotate_state($state);
-            $r = rotate_identity_unlocked('429 again after a session cycle', true);
-            $ip = wait_egress_change($before, 20.0);
-            if ($ip !== '') {
-                $state['lastIp'] = $ip;
-                $state['ipChanged'] = ($before !== '' && $ip !== $before);
-            }
-            write_rotate_state($state);
-            return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
-        }
-
-        $state['stage'] = 'session';
-        write_rotate_state($state);
-        $r = restart_warp_session();
-        // Give the new MASQUE session time to actually take over before judging.
-        $after = wait_egress_change($before, 20.0);
-        if ($r['ok'] && $after !== '' && $after !== $before) {
-            $state['sessionCount'] = (int) ($state['sessionCount'] ?? 0) + 1;
-            $state['lastIp'] = $after;
-            $state['ipChanged'] = true;
-            write_rotate_state($state);
-            zlog('session cycle produced a new egress: ' . $before . ' -> ' . $after);
-            return ['ok' => true, 'stage' => 'session', 'ip' => $after];
-        }
-
-        // Same address, or the tunnel did not come back: escalate now rather
-        // than spending another 429 to learn the same thing.
-        zlog('session cycle gave ' . ($after === '' ? 'no tunnel' : 'the same address')
-            . '; escalating to a new identity');
-        $r = rotate_identity_unlocked('session cycle produced no new address', true);
-        $ip = wait_egress_change($before, 20.0);
-        if ($ip !== '') {
-            $state['lastIp'] = $ip;
-            $state['ipChanged'] = ($before !== '' && $ip !== $before);
-        }
-        write_rotate_state($state);
-        return ['ok' => $r['ok'], 'stage' => 'identity', 'ip' => $ip, 'reason' => $r['reason'] ?? ''];
-    } finally {
-        flock($lock, LOCK_UN);
-        fclose($lock);
-    }
-}
-
 /** POST JSON to the local gateway and return the status code and body. */
-function gateway_post_json(int $port, string $path, string $body, float $timeout = 60.0): array
-{
+function gateway_post_json(
+    int $port,
+    string $path,
+    string $body,
+    float $timeout = 60.0,
+    array $headers = []
+): array {
     $fp = @fsockopen('127.0.0.1', $port, $e, $s, $timeout);
     if ($fp === false) {
         return ['status' => 0, 'body' => '', 'error' => 'connect failed'];
     }
     stream_set_timeout($fp, (int) $timeout);
-    $head = "POST {$path} HTTP/1.0\r\nHost: 127.0.0.1\r\n"
-        . "content-type: application/json\r\n"
-        . 'content-length: ' . strlen($body) . "\r\n"
-        . "connection: close\r\n\r\n";
-    @fwrite($fp, $head . $body);
+    $hdrs = [
+        "POST {$path} HTTP/1.0",
+        'Host: 127.0.0.1',
+        'content-type: application/json',
+        'content-length: ' . strlen($body),
+    ];
+    foreach ($headers as $h) {
+        $hdrs[] = $h;
+    }
+    $hdrs[] = 'connection: close';
+    @fwrite($fp, implode("\r\n", $hdrs) . "\r\n\r\n" . $body);
     $raw = '';
     while (!feof($fp)) {
         $c = fread($fp, 8192);
@@ -1795,33 +1972,35 @@ function gateway_post_json(int $port, string $path, string $body, float $timeout
     return ['status' => $status, 'body' => substr($raw, $split + 4), 'error' => ''];
 }
 
-function read_quota_state(): array
+function read_probe_state(): array
 {
-    $f = state_dir() . '/quota.json';
+    $f = state_dir() . '/probe.json';
     if (!@is_file($f)) {
-        return ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0];
+        return ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0, 'up429' => 0];
     }
     $d = json_decode((string) @file_get_contents($f), true);
-    return is_array($d) ? $d : ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0];
+    return is_array($d)
+        ? $d
+        : ['state' => 'unknown', 'lastAt' => 0, 'lastStatus' => 0, 'consecutiveLimited' => 0, 'up429' => 0];
 }
 
-function write_quota_state(array $state): void
+function write_probe_state(array $state): void
 {
     @file_put_contents(
-        state_dir() . '/quota.json',
+        state_dir() . '/probe.json',
         json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n",
         LOCK_EX
     );
 }
 
 /**
- * Ask the upstream whether this egress still has free quota.
+ * Ask the upstream for one tiny completion, through the local gateway and with
+ * the server key the relay itself injects on /v1.
  *
- * The tunnel check only proves traffic leaves through WARP; it says nothing
- * about the free tier, which answers 429 before any turn. One tiny completion is
- * the only honest probe. max_tokens is small and the body is short.
+ * This only records a 429. opencode2api owns retry/exit selection; rotating a
+ * session from PHP is deliberately not part of the C plan.
  */
-function probe_quota(float $timeout = 60.0): array
+function probe_chat(float $timeout = 30.0): array
 {
     if (!port_open(zen_port())) {
         return ['status' => 0, 'error' => 'gateway not listening', 'body' => ''];
@@ -1832,7 +2011,13 @@ function probe_quota(float $timeout = 60.0): array
         'max_tokens' => 4,
         'stream' => false,
     ], JSON_UNESCAPED_UNICODE);
-    $r = gateway_post_json(zen_port(), '/v1/chat/completions', (string) $body, $timeout);
+    $r = gateway_post_json(
+        zen_port(),
+        '/v1/chat/completions',
+        (string) $body,
+        $timeout,
+        ['Authorization: Bearer ' . local_key()]
+    );
     return [
         'status' => $r['status'],
         'error' => $r['error'],
@@ -1840,18 +2025,11 @@ function probe_quota(float $timeout = 60.0): array
     ];
 }
 
-/**
- * Probe, and rotate on 429.
- *
- * handle_429() restarts the MASQUE session first and replaces the identity only
- * when that did not help, which is the same order the Node templates use. It
- * cannot run inside boot(): boot() holds boot.lock and handle_429() re-enters it
- * through rotate_identity(), so the heartbeat calls this outside any boot.
- */
-function quota_check(bool $rotateOn429 = true, int $tries = 2): array
+/** Probe under probe.lock. A 429 is recorded, never acted on. */
+function probe_check(): array
 {
     $dir = state_dir();
-    $lock = @fopen($dir . '/quota.lock', 'c');
+    $lock = @fopen($dir . '/probe.lock', 'c');
     if ($lock === false) {
         return ['state' => 'unknown', 'reason' => 'no lock file'];
     }
@@ -1861,49 +2039,30 @@ function quota_check(bool $rotateOn429 = true, int $tries = 2): array
     @set_time_limit(0);
     @ignore_user_abort(true);
     try {
-        $s = read_quota_state();
+        $s = read_probe_state();
         $s['lastAt'] = time();
         $s['state'] = 'probing';
         // Persist the attempt before the network call. Without this, a probe cut
         // short by the worker timeout left lastAt untouched and every following
         // health check started another one.
-        write_quota_state($s);
-        for ($i = 0; $i < max(1, $tries); $i++) {
-            $r = probe_quota();
-            $s['lastStatus'] = $r['status'];
-            $s['lastError'] = $r['error'];
-            $s['lastBody'] = $r['body'];
-            if ($r['status'] === 200) {
-                $s['state'] = 'ok';
-                $s['consecutiveLimited'] = 0;
-                $s['lastOkAt'] = time();
-                write_quota_state($s);
-                return $s;
-            }
-            if ($r['status'] !== 429) {
-                $s['state'] = $r['status'] === 0 ? 'unreachable' : 'error';
-                write_quota_state($s);
-                return $s;
-            }
-
+        write_probe_state($s);
+        $r = probe_chat();
+        $s['lastStatus'] = $r['status'];
+        $s['lastError'] = $r['error'];
+        $s['lastBody'] = $r['body'];
+        if ($r['status'] === 200) {
+            $s['state'] = 'ok';
+            $s['consecutiveLimited'] = 0;
+            $s['lastOkAt'] = time();
+        } elseif ($r['status'] === 429) {
             $s['state'] = 'limited';
             $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
-            write_quota_state($s);
-            if (!$rotateOn429 || $i + 1 >= $tries) {
-                break;
-            }
-            $rot = handle_429();
-            $s['lastRotate'] = [
-                'stage' => $rot['stage'] ?? '',
-                'ip' => $rot['ip'] ?? '',
-                'ok' => !empty($rot['ok']),
-                'at' => time(),
-            ];
-            zlog('quota probe got 429; rotated ' . ($rot['stage'] ?? '?')
-                . ' -> ' . ($rot['ip'] ?? '?'));
-            write_quota_state($s);
+            $s['up429'] = (int) ($s['up429'] ?? 0) + 1;
+            zlog('probe got 429; opencode2api owns the retry');
+        } else {
+            $s['state'] = $r['status'] === 0 ? 'unreachable' : 'error';
         }
-        write_quota_state($s);
+        write_probe_state($s);
         return $s;
     } finally {
         flock($lock, LOCK_UN);
@@ -1912,32 +2071,32 @@ function quota_check(bool $rotateOn429 = true, int $tries = 2): array
 }
 
 /** Record what a served request saw, so /status reflects reality between probes. */
-function note_quota(int $status): void
+function note_upstream(int $status): void
 {
     // Same lock as the probe: without it a served request and a running probe
     // overwrite each other's view, and the last writer wins at random.
-    $lock = @fopen(state_dir() . '/quota.lock', 'c');
+    $lock = @fopen(state_dir() . '/probe.lock', 'c');
     if ($lock === false) {
         return;
     }
     if (!flock($lock, LOCK_EX | LOCK_NB)) {
-        // A probe is in flight and will write a fresher result than this request.
         fclose($lock);
         return;
     }
     try {
-        $s = read_quota_state();
-        $s['lastAt'] = time();
-        $s['lastStatus'] = $status;
+        $s = read_probe_state();
+        $s['lastServedAt'] = time();
+        $s['lastServedStatus'] = $status;
         if ($status === 429) {
             $s['state'] = 'limited';
             $s['consecutiveLimited'] = (int) ($s['consecutiveLimited'] ?? 0) + 1;
+            $s['up429'] = (int) ($s['up429'] ?? 0) + 1;
         } elseif ($status > 0 && $status < 400) {
             $s['state'] = 'ok';
             $s['consecutiveLimited'] = 0;
             $s['lastOkAt'] = time();
         }
-        write_quota_state($s);
+        write_probe_state($s);
     } finally {
         flock($lock, LOCK_UN);
         fclose($lock);
@@ -1945,22 +2104,21 @@ function note_quota(int $status): void
 }
 
 /**
- * Periodic probe, emulated for a per-request runtime.
+ * Periodic chat probe, emulated for a per-request runtime.
  *
  * There is no long-lived process to hold a timer, so every health/status hit
  * checks whether the last probe is old enough. If it is, the response is finished
- * first and the probe (and any rotation) runs after it; the caller never waits.
+ * first and the probe runs after it; the caller never waits.
  */
-function quota_heartbeat(): void
+function probe_heartbeat(): void
 {
-    $interval = (int) setting('QUOTA_PROBE_SEC', '300');
+    $interval = (int) setting('PROBE_CHAT_INTERVAL_SEC', '900');
     if ($interval <= 0) {
         return;
     }
-    $s = read_quota_state();
+    $s = read_probe_state();
     // A probe killed by the worker timeout leaves "probing" behind. Retry it
-    // after 120 s instead of waiting the whole interval, or the state would look
-    // stuck forever on a node that gets no other traffic.
+    // after 120 s instead of waiting the whole interval.
     $staleProbe = ($s['state'] ?? '') === 'probing'
         && (time() - (int) ($s['lastAt'] ?? 0)) > 120;
     if (!$staleProbe
@@ -1968,51 +2126,21 @@ function quota_heartbeat(): void
         && (time() - (int) $s['lastAt']) < max(60, $interval)) {
         return;
     }
-    // Do not take quota.lock here: quota_check() owns it. Holding it across the
-    // call made the inner flock fail, so every heartbeat reported "busy" and the
-    // probe never ran.
+    // Do not take probe.lock here: probe_check() owns it.
     @set_time_limit(0);
     @ignore_user_abort(true);
     if (function_exists('fastcgi_finish_request')) {
         fastcgi_finish_request();
     }
-    $q = quota_check(true, 2);
-    zlog('quota heartbeat: ' . ($q['state'] ?? '?')
+    $q = probe_check();
+    zlog('probe heartbeat: ' . ($q['state'] ?? '?')
         . ' status=' . ($q['lastStatus'] ?? 0));
 }
 
-
-function note_success(): void
-{
-    $state = read_rotate_state();
-    if ((int) ($state['consecutive429'] ?? 0) !== 0) {
-        $state['consecutive429'] = 0;
-        write_rotate_state($state);
-    }
-}
-
-function read_rotate_state(): array
-{
-    $f = state_dir() . '/rotate.json';
-    if (!@is_file($f)) {
-        return [];
-    }
-    $d = json_decode((string) @file_get_contents($f), true);
-    return is_array($d) ? $d : [];
-}
-
-function write_rotate_state(array $state): void
-{
-    @file_put_contents(
-        state_dir() . '/rotate.json',
-        json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n"
-    );
-}
-
 if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
-    // Both hops matter. If usque died while zen-direct stayed up, the gateway is
-    // listening but has nowhere to send traffic, so a port check on the gateway
-    // alone would serve errors forever and never repair the tunnel.
+    // Both hops matter. If usque died while opencode2api stayed up, the gateway
+    // is listening but has nowhere to send traffic, so a port check on the
+    // gateway alone would serve errors forever and never repair the tunnel.
     if (!port_open($zenPort) || !port_open($warpPort)) {
         $b = boot();
         if (!$b['ok'] || !port_open($zenPort) || !port_open($warpPort)) {
@@ -2044,9 +2172,12 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     if (($ct = $_SERVER['CONTENT_TYPE'] ?? '') !== '') {
         $hdrs[] = 'Content-Type: ' . $ct;
     }
-    if (($auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '') !== '') {
-        $hdrs[] = 'Authorization: ' . $auth;
+    if (($accept = $_SERVER['HTTP_ACCEPT'] ?? '') !== '') {
+        $hdrs[] = 'Accept: ' . $accept;
     }
+    // Always the local server key: the client cannot know it, and a client-sent
+    // Authorization must not pass through to the gateway.
+    $hdrs[] = 'Authorization: Bearer ' . local_key();
     if (is_string($body) && $body !== '') {
         $hdrs[] = 'Content-Length: ' . strlen($body);
     }
@@ -2105,21 +2236,18 @@ if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {
     }
     fclose($fp);
 
-    // 429 means this WARP egress is out of quota. Hand the response back first,
-    // then recover: cycle the session (cheap, usually a new address) and only
-    // replace the identity if that did not help. fastcgi_finish_request() ends
-    // the client's wait without ending the script.
+    // A 429 means this egress is out of free quota. Record it and return the
+    // upstream body; opencode2api owns retries and exit selection, so PHP does
+    // not rotate or reset anything here.
     if ($upstreamStatus === 429) {
         // The API explains why it refused; without this the log only said "429".
         zlog('upstream 429 body: ' . substr(preg_replace('/\s+/', ' ', $prefix), 0, 240));
-        note_quota(429);
+        note_upstream(429);
         if (function_exists('fastcgi_finish_request')) {
             fastcgi_finish_request();
         }
-        handle_429();
     } elseif ($upstreamStatus > 0 && $upstreamStatus < 400) {
-        note_success();
-        note_quota($upstreamStatus);
+        note_upstream($upstreamStatus);
     }
     return;
 }
@@ -2135,9 +2263,9 @@ if ($path === '/' || $path === '/index.php') {
         . "<h1>zen-node</h1><table>"
         . "<tr><td>warp (socks5)</td><td><code>{$wp}</code> 127.0.0.1:{$warpPort}</td></tr>"
         . "<tr><td>gateway</td><td><code>{$gw}</code> 127.0.0.1:{$zenPort}</td></tr>"
-        . "</table><p>First request downloads usque and zen-direct, registers a "
-        . "WARP identity, starts the MASQUE tunnel, and verifies that traffic "
-        . "exits through it.</p>"
+        . "</table><p>First request downloads usque and opencode2api, registers a "
+        . "WARP identity, starts the MASQUE tunnel, and points the anonymous "
+        . "gateway at its SOCKS5 listener.</p>"
         . "<p><a href=/status>/status</a> &middot; <a href=/healthz>/healthz</a>"
         . " &middot; <a href=/log>/log</a></p>";
     return;
