@@ -483,6 +483,12 @@ const OPENCODE2API_SIZE = 13918392;
 const OPENCODE2API_PATH = path.join(ASSET_DIR, 'opencode2api');
 const OPENCODE2API_CONFIG = path.join(LOG_DIR, 'opencode2api.json');
 const OPENCODE2API_LOCAL_KEY = crypto.randomBytes(24).toString('base64url');
+// zen-direct (and the VPNGate selector that verifies each exit) uses the v1
+// /zen origin with the public anonymous credential. Point the keyless lane at
+// the same origin so opencode2api rides the lane the selector actually proved
+// works through each VPNGate node; /inference is the default but is often
+// IP-blocked on shared VPN exits. Override with OPENCODE2API_ANON_UPSTREAM.
+const OPENCODE2API_ANON_UPSTREAM = String(env.OPENCODE2API_ANON_UPSTREAM || 'https://opencode.ai/zen');
 DATA_PLANE_AUTH = `Bearer ${OPENCODE2API_LOCAL_KEY}`;
 
 async function ensureOpencode2api() {
@@ -547,7 +553,7 @@ function writeOpencode2apiConfig(useProxy) {
     upstream: {
       zen: 'https://opencode.ai/zen',
       go: 'https://opencode.ai/zen/go',
-      anonymous: 'https://opencode.ai/inference',
+      anonymous: OPENCODE2API_ANON_UPSTREAM,
       prompt_environment: {},
     },
     retry: {
