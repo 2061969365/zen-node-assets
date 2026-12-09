@@ -270,7 +270,14 @@ jobs:
           esac
 
           echo "restart"
-          curl -fsS -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/restart" >/dev/null
+          restart_code=""
+          for i in $(seq 1 30); do
+            restart_code=$(curl -s -o /tmp/restart.json -w '%{http_code}' -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/restart" || true)
+            [ "$restart_code" = "202" ] && break
+            sleep 1
+          done
+          echo "restart status=$restart_code body=$(cat /tmp/restart.json 2>/dev/null || true)"
+          [ "$restart_code" = "202" ]
           sleep 2
           code=""
           for i in $(seq 1 150); do
@@ -311,7 +318,14 @@ jobs:
           [ "$code" = "200" ]
 
           echo "rotate"
-          curl -fsS -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/rotate" >/dev/null
+          rotate_code=""
+          for i in $(seq 1 30); do
+            rotate_code=$(curl -s -o /tmp/rotate.json -w '%{http_code}' -X POST -H "Authorization: Bearer test" "http://127.0.0.1:$PORT/_zen/node/v1/rotate" || true)
+            [ "$rotate_code" = "202" ] && break
+            sleep 1
+          done
+          echo "rotate status=$rotate_code body=$(cat /tmp/rotate.json 2>/dev/null || true)"
+          [ "$rotate_code" = "202" ]
           sleep 2
           code=""
           for i in $(seq 1 150); do
