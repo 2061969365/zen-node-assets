@@ -255,6 +255,13 @@ if 'opencode2api' in src:
         # as a script. Resolve the CLI binary by probing candidates; only use
         # PHP_BINARY when it is not the FPM binary.
         'boot spawn probes cli binary': 'php-fpm' in src and 'PHP_CLI_BINARY' in src,
+        # verify_tunnel failing because no egress was observed in 25s (TLS
+        # timeouts to ipify on a degraded tunnel) is inconclusive, not a
+        # leak. Killing an otherwise-ready gateway then makes /health 503,
+        # which retriggers boot_async and loops restarts every ~90s. Only a
+        # proven leak (egress == host IP) may tear the gateway down.
+        'verify only kills gateway on proven leak': "['leaked']" in src and "($verify['leaked'] ?? false)" in src,
+        'verify reuses cached egress': 'egress.json' in src and 'cached egress' in src,
     })
 
 bad = 0

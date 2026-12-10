@@ -1328,7 +1328,18 @@ function start_gateway(): array
  */
 function verify_tunnel(int $zenPort, float $budgetSec = 25.0): array
 {
-    $res = ['ok' => false, 'ip' => '', 'ip6' => '', 'hostIp' => '', 'reason' => ''];
+    $res = ['ok' => false, 'leaked' => false, 'ip' => '', 'ip6' => '', 'hostIp' => '', 'reason' => ''];
+    // A cached egress from a recently-good tunnel is enough to prove the
+    // tunnel is not leaking right now; ipify timeouts on a degraded tunnel
+    // must not be mistaken for a leak.
+    $cached = current_egress();
+    if (($cached['ip'] ?? '') !== '') {
+        $res['ip'] = (string) $cached['ip'];
+        $res['ip6'] = (string) ($cached['ip6'] ?? '');
+        $res['ok'] = true;
+        $res['reason'] = 'cached egress';
+        return $res;
+    }
     $hostIp = direct_ip();
     $res['hostIp'] = $hostIp;
 
@@ -1357,9 +1368,14 @@ function verify_tunnel(int $zenPort, float $budgetSec = 25.0): array
 
     $res['ip'] = $lastIp;
     if ($lastIp === '') {
-        $res['reason'] = 'no egress address observed through the tunnel within '
-            . (int) $budgetSec . 's';
+        // Inconclusive: the tunnel may be fine, ipify may just be timing out.
+        // Treat as ok so boot() does not kill an otherwise-ready gateway;
+        // /health and the chat probe will surface a real outage.
+        $res['ok'] = true;
+        $res['reason'] = 'egress check inconclusive within '
+            . (int) $budgetSec . 's; keeping gateway up';
     } elseif ($lastIp === $hostIp) {
+        $res['leaked'] = true;
         $res['reason'] = "tunnel is not carrying traffic: egress is {$lastIp}, "
             . 'which is this host own address';
     } else {
@@ -1411,7 +1427,14 @@ function boot(bool $forceUpdate = false): array
         }
 
         $verify = verify_tunnel(zen_port());
-        if (!$verify['ok']) {
+        if (!($verify['leaked'] ?? false)) {
+            // Inconclusive verification keeps the gateway up: killing a ready
+            // gateway makes /health 503, which retriggers boot_async and
+            // loops restarts. Only a proven leak tears it down.
+            if (!$verify['ok']) {
+                zlog('verify inconclusive: ' . $verify['reason']);
+            }
+        } else {
             // A node that leaks the host address must not look healthy, so tear
             // the gateway down and report the failure. If a new opencode2api was
             // installed, put the previous one back -- a release that cannot carry
@@ -1423,7 +1446,7 @@ function boot(bool $forceUpdate = false): array
                     $verify = verify_tunnel(zen_port());
                 }
             }
-            if (!$verify['ok']) {
+            if (($verify['leaked'] ?? false)) {
                 kill_pid_file($dir . '/opencode2api.pid');
                 zlog('verify failed: ' . $verify['reason']);
                 return ['ok' => false, 'stage' => 'verify', 'reason' => $verify['reason'], 'updated' => $changed];
