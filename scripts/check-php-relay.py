@@ -286,6 +286,13 @@ if 'opencode2api' in src:
         'hot paths cap the gateway probe': src.count("gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0)") >= 3,
         # Build fingerprint so a deploy can be confirmed remotely from /health.
         'health carries the build marker': 'RELAY_BUILD' in src and src.count("'build' => RELAY_BUILD") >= 2,
+        # A stale-but-listening usque (listener up, tunnel dead) used to be kept
+        # forever by an early "already listening" return, so the gateway never
+        # became ready. start_warp must probe the existing listener, replace a
+        # dead one, and re-register so the --local-dns fallback can finally run.
+        'start_warp probes an existing listener': 'already carrying traffic' in src and 'staleListener' in src,
+        'start_warp replaces a dead listener': 'carries no traffic; replacing' in src,
+        'start_warp re-registers after replacing': "!$staleListener" in src,
     })
 
 bad = 0

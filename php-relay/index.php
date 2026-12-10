@@ -108,7 +108,7 @@ const O2A_SIZE = 13918392;
 // Build fingerprint so a deploy can be verified remotely: after uploading this
 // file, GET /health must carry "build":"2026.12.10.4-loopfix". Its absence
 // means the host is still serving an older copy.
-const RELAY_BUILD = '2026.12.10.4-loopfix';
+const RELAY_BUILD = '2026.12.10.5-warpwatch';
 
 function o2a_tar_url(): string
 {
@@ -1149,10 +1149,27 @@ function start_warp(): array
     $port = warp_port();
     $res = ['ok' => false, 'reason' => '', 'pid' => 0];
 
+    // A listening port only proves the SOCKS listener is up: usque opens it
+    // before the MASQUE path carries traffic. A previous boot can leave a
+    // listener whose tunnel DNS is dead, and the old early-return kept that
+    // stale process forever (the gateway never became ready, and --local-dns
+    // was never tried). Probe the live listener and replace a dead one.
+    $staleListener = false;
     if (port_open($port)) {
-        $res['ok'] = true;
-        $res['reason'] = 'already listening';
-        return $res;
+        $probe = socks_probe($port, 12.0);
+        if ($probe['ok']) {
+            $res['ok'] = true;
+            $res['reason'] = 'already carrying traffic';
+            $res['ip'] = $probe['ip'];
+            $res['dns'] = 'existing';
+            return $res;
+        }
+        $staleListener = true;
+        zlog('usque listener is up but carries no traffic; replacing it: ' . $probe['error']);
+        kill_pid_file($dir . '/warp.pid');
+        for ($i = 0; $i < 40 && port_open($port); $i++) {
+            usleep(250000);
+        }
     }
     if (!can_spawn()) {
         $res['reason'] = 'this host disables exec/shell_exec/proc_open';
@@ -1185,7 +1202,7 @@ function start_warp(): array
     $needRegister = true;
     if (@is_file($cfg)) {
         $parsed = json_decode((string) @file_get_contents($cfg), true);
-        if (is_array($parsed) && !empty($parsed['private_key'])) {
+        if (is_array($parsed) && !empty($parsed['private_key']) && !$staleListener) {
             $needRegister = false;
         }
     }
