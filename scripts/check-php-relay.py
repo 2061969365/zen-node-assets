@@ -277,6 +277,13 @@ if 'opencode2api' in src:
         'health path uses cached egress only': 'cached_egress()' in src.split("if ($path === '/health')")[1].split("probe_heartbeat()")[0] if "if ($path === '/health')" in src else False,
         'status path does not call direct_ip': 'direct_ip()' not in src.split("if ($path === '/status')")[1].split("probe_heartbeat()")[0] if "if ($path === '/status')" in src else False,
         'egress cache read is file-only': 'function cached_egress' in src and 'egress.json' in src,
+        # gateway_http's read loop used to only stop on fread()===false. On a
+        # stream read timeout fread returns '' and feof stays false, so the loop
+        # spun until FPM request_terminate_timeout SIGKILLed the child (~30s).
+        # It must stop on stream timed_out and on a wall-clock deadline.
+        'gateway_http breaks on read timeout': 'stream_get_meta_data' in src and "'timed_out'" in src,
+        'gateway_http enforces wall clock': 'microtime(true) >= $deadline' in src,
+        'hot paths cap the gateway probe': src.count("gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0)") >= 3,
     })
 
 bad = 0

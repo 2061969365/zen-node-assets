@@ -423,12 +423,20 @@ function gateway_http(
         @fwrite($fp, $body);
     }
     $raw = '';
+    $deadline = microtime(true) + $timeout;
     while (!feof($fp)) {
-        $c = fread($fp, 8192);
-        if ($c === false) {
+        $c = @fread($fp, 8192);
+        if ($c === false || $c === '') {
             break;
         }
         $raw .= $c;
+        if (microtime(true) >= $deadline) {
+            break;
+        }
+        $meta = stream_get_meta_data($fp);
+        if (!empty($meta['timed_out'])) {
+            break;
+        }
     }
     fclose($fp);
     $split = strpos($raw, "\r\n\r\n");
@@ -1665,7 +1673,7 @@ if ($path === '/health') {
 
     $gwUp = port_open($zenPort);
     $warpUp = port_open($warpPort);
-    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0) : null;
     $gwJson = is_array($h) && is_array($h['json']) ? $h['json'] : null;
     $gwReady = $gwJson !== null && $h['status'] === 200
         && (!isset($gwJson['ready']) || $gwJson['ready'] !== false);
@@ -1766,7 +1774,7 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
 
     if ($action === 'status') {
         $gwUp = port_open($zenPort);
-        $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+        $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0) : null;
         $gwJson = is_array($h) && is_array($h['json']) ? $h['json'] : null;
         $eg = cached_egress();
         mgmt_json(200, [
@@ -1869,7 +1877,7 @@ if ($path === '/status') {
     header('cache-control: no-store');
     $dir = state_dir();
     $gwUp = port_open($zenPort);
-    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
+    $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0) : null;
     $health = is_array($h) ? ($h['json'] ?? null) : null;
     $eg = cached_egress();
     $hostIp = '';
@@ -2045,12 +2053,20 @@ function gateway_post_json(
     $hdrs[] = 'connection: close';
     @fwrite($fp, implode("\r\n", $hdrs) . "\r\n\r\n" . $body);
     $raw = '';
+    $deadline = microtime(true) + $timeout;
     while (!feof($fp)) {
-        $c = fread($fp, 8192);
-        if ($c === false) {
+        $c = @fread($fp, 8192);
+        if ($c === false || $c === '') {
             break;
         }
         $raw .= $c;
+        if (microtime(true) >= $deadline) {
+            break;
+        }
+        $meta = stream_get_meta_data($fp);
+        if (!empty($meta['timed_out'])) {
+            break;
+        }
     }
     fclose($fp);
     $split = strpos($raw, "\r\n\r\n");
