@@ -284,6 +284,8 @@ if 'opencode2api' in src:
         'gateway_http breaks on read timeout': 'stream_get_meta_data' in src and "'timed_out'" in src,
         'gateway_http enforces wall clock': 'microtime(true) >= $deadline' in src,
         'hot paths cap the gateway probe': src.count("gateway_http($zenPort, '/healthz', 'GET', null, [], 3.0)") >= 3,
+        # Build fingerprint so a deploy can be confirmed remotely from /health.
+        'health carries the build marker': 'RELAY_BUILD' in src and src.count("'build' => RELAY_BUILD") >= 2,
     })
 
 bad = 0

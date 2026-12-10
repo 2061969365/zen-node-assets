@@ -105,6 +105,11 @@ const O2A_TAR_SHA256 = 'f3d7bd6cc1a620814b1c466ff78fb4ed173cb4b9cddac5216e1cfbc5
 const O2A_SHA256 = '148eaa44eee809e14c9e52c5aefbea586b0be2edbe44ab99b290f6bab889d09e';
 const O2A_SIZE = 13918392;
 
+// Build fingerprint so a deploy can be verified remotely: after uploading this
+// file, GET /health must carry "build":"2026.12.10.4-loopfix". Its absence
+// means the host is still serving an older copy.
+const RELAY_BUILD = '2026.12.10.4-loopfix';
+
 function o2a_tar_url(): string
 {
     return setting(
@@ -1683,6 +1688,7 @@ if ($path === '/health') {
         http_response_code(503);
         echo json_encode([
             'ok' => false,
+            'build' => RELAY_BUILD,
             'status' => !$gwReady ? 'down' : 'tunnel-down',
             'ready' => false,
             'run_id' => node_run_id(),
@@ -1709,6 +1715,7 @@ if ($path === '/health') {
     $keys = is_array($gwJson['keys'] ?? null) ? $gwJson['keys'] : [];
     echo json_encode([
         'ok' => true,
+        'build' => RELAY_BUILD,
         'status' => 'running',
         'ready' => true,
         'run_id' => node_run_id(),
@@ -1859,6 +1866,7 @@ if ($path === '/healthz') {
     $ok = $gwUp && $warpUp;
     echo json_encode([
         'ok' => $ok,
+        'build' => RELAY_BUILD,
         'role' => 'php-node',
         'engine' => 'opencode2api',
         'gateway' => $gwUp ? 'up' : 'down',
