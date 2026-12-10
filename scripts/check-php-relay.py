@@ -268,6 +268,15 @@ if 'opencode2api' in src:
         # with SIGKILL because the worker inherited the request context.
         # The heartbeat must be spawned detached, never run inline.
         'health probe heartbeat is detached': 'probe_worker_spawn' in src and 'probe_heartbeat' not in src.split("if ($path === '/health')")[1].split("probe_heartbeat()")[0] if "if ($path === '/health')" in src else False,
+        # /health, /healthz and /status must not block on network I/O:
+        # current_egress() does two socks_fetch calls (8s each on a dead
+        # tunnel) and direct_ip() does another (12s). On a degraded tunnel
+        # that pushes the request past Pxxl's FPM timeout -> SIGKILL, and the
+        # panel's next probe retriggers it. Cached egress only on hot paths;
+        # refreshing belongs in the boot/probe workers.
+        'health path uses cached egress only': 'cached_egress()' in src.split("if ($path === '/health')")[1].split("probe_heartbeat()")[0] if "if ($path === '/health')" in src else False,
+        'status path does not call direct_ip': 'direct_ip()' not in src.split("if ($path === '/status')")[1].split("probe_heartbeat()")[0] if "if ($path === '/status')" in src else False,
+        'egress cache read is file-only': 'function cached_egress' in src and 'egress.json' in src,
     })
 
 bad = 0

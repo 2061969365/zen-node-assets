@@ -541,6 +541,19 @@ function direct_ip(float $timeout = 12.0): string
  * its SOCKS5 listener, so the honest source is a request sent through that same
  * listener. Cached briefly: the panel polls /health often.
  */
+/** Cached egress only: file read, never network. Safe on hot paths. */
+function cached_egress(): array
+{
+    $file = state_dir() . '/egress.json';
+    if (@is_file($file)) {
+        $d = json_decode((string) @file_get_contents($file), true);
+        if (is_array($d)) {
+            return $d;
+        }
+    }
+    return ['ip' => '', 'ip6' => '', 'at' => 0];
+}
+
 function current_egress(bool $refresh = false): array
 {
     $file = state_dir() . '/egress.json';
@@ -1684,7 +1697,7 @@ if ($path === '/health') {
         return;
     }
 
-    $eg = current_egress();
+    $eg = cached_egress();
     $keys = is_array($gwJson['keys'] ?? null) ? $gwJson['keys'] : [];
     echo json_encode([
         'ok' => true,
@@ -1755,7 +1768,7 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
         $gwUp = port_open($zenPort);
         $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
         $gwJson = is_array($h) && is_array($h['json']) ? $h['json'] : null;
-        $eg = current_egress();
+        $eg = cached_egress();
         mgmt_json(200, [
             'nodeId' => setting('NODE_ID', 'php-usque-1'),
             'templateType' => setting('PANEL_TEMPLATE_TYPE', 'warp'),
@@ -1768,7 +1781,7 @@ if (strncmp($path, '/_zen/node/v1/', 14) === 0) {
             'egress' => [
                 'ip' => $eg['ip'] ?? '',
                 'ip6' => $eg['ip6'] ?? '',
-                'hostIp' => direct_ip(),
+                'hostIp' => '',
             ],
             'gateway' => $gwJson ? [
                 'version' => $gwJson['version'] ?? O2A_VERSION,
@@ -1858,8 +1871,8 @@ if ($path === '/status') {
     $gwUp = port_open($zenPort);
     $h = $gwUp ? gateway_http($zenPort, '/healthz', 'GET', null, [], 6.0) : null;
     $health = is_array($h) ? ($h['json'] ?? null) : null;
-    $eg = current_egress();
-    $hostIp = direct_ip();
+    $eg = cached_egress();
+    $hostIp = '';
 
     echo json_encode([
         'php' => PHP_VERSION,
