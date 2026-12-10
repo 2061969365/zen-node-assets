@@ -1473,12 +1473,19 @@ function boot(bool $forceUpdate = false): array
 }
 
 // Detached boot worker: `php index.php --boot-worker [--force]`.
-// Runs outside FPM so request_terminate_timeout cannot SIGKILL it mid-boot.
+// Detached probe worker: `php index.php --probe-worker`.
+// Both run outside FPM so request_terminate_timeout cannot SIGKILL them.
 if (PHP_SAPI === 'cli' && isset($argv) && in_array('--boot-worker', $argv, true)) {
     @set_time_limit(0);
     $b = boot(in_array('--force', $argv, true));
     echo json_encode($b) . "\n";
     exit($b['ok'] ? 0 : 1);
+}
+if (PHP_SAPI === 'cli' && isset($argv) && in_array('--probe-worker', $argv, true)) {
+    @set_time_limit(0);
+    $q = probe_check();
+    echo json_encode($q) . "\n";
+    exit(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -2196,15 +2203,47 @@ function probe_heartbeat(): void
         && (time() - (int) $s['lastAt']) < max(60, $interval)) {
         return;
     }
-    // Do not take probe.lock here: probe_check() owns it.
-    @set_time_limit(0);
-    @ignore_user_abort(true);
-    if (function_exists('fastcgi_finish_request')) {
-        fastcgi_finish_request();
+    // Spawn a detached CLI probe worker. Running probe_check() inline here
+    // holds the FPM child while the chat probe runs (up to ~30s+, longer on
+    // timeouts), and Pxxl kills the child with SIGKILL at its timeout.
+    if (!probe_worker_spawn()) {
+        // Fallback only when CLI spawn is unavailable.
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        }
+        $q = probe_check();
+        zlog('probe heartbeat: ' . ($q['state'] ?? '?')
+            . ' status=' . ($q['lastStatus'] ?? 0));
     }
-    $q = probe_check();
-    zlog('probe heartbeat: ' . ($q['state'] ?? '?')
-        . ' status=' . ($q['lastStatus'] ?? 0));
+}
+
+/** Run probe_check() in a detached CLI worker so the FPM child returns fast. */
+function probe_worker_spawn(): bool
+{
+    if (!(function_exists('exec') || function_exists('shell_exec'))) {
+        return false;
+    }
+    $script = __FILE__;
+    $php = '';
+    if (defined('PHP_CLI_BINARY') && PHP_CLI_BINARY !== '') {
+        $php = PHP_CLI_BINARY;
+    }
+    if ($php === '' || strpos($php, 'php-fpm') !== false) {
+        $out = [];
+        @exec('command -v php 2>/dev/null || command -v php8.4 2>/dev/null || command -v php-cli 2>/dev/null', $out);
+        $php = $out[0] ?? '';
+    }
+    if ($php === '' && defined('PHP_BINARY') && PHP_BINARY !== '' && strpos(PHP_BINARY, 'php-fpm') === false) {
+        $php = PHP_BINARY;
+    }
+    if ($php === '') {
+        $php = 'php';
+    }
+    $cmd = 'nohup ' . escapeshellarg($php) . ' ' . escapeshellarg($script)
+        . ' --probe-worker'
+        . ' >> ' . escapeshellarg(state_dir() . '/probe-worker.log') . ' 2>&1 &';
+    @exec($cmd);
+    return true;
 }
 
 if ($path === '/v1' || strncmp($path, '/v1/', 4) === 0) {

@@ -262,6 +262,12 @@ if 'opencode2api' in src:
         # proven leak (egress == host IP) may tear the gateway down.
         'verify only kills gateway on proven leak': "['leaked']" in src and "($verify['leaked'] ?? false)" in src,
         'verify reuses cached egress': 'egress.json' in src and 'cached egress' in src,
+        # /health must finish well inside FPM's request_terminate_timeout
+        # (~60s on Pxxl). probe_heartbeat() runs a full chat probe after the
+        # reply; boot_async() spawns a worker. Both were killing FPM children
+        # with SIGKILL because the worker inherited the request context.
+        # The heartbeat must be spawned detached, never run inline.
+        'health probe heartbeat is detached': 'probe_worker_spawn' in src and 'probe_heartbeat' not in src.split("if ($path === '/health')")[1].split("probe_heartbeat()")[0] if "if ($path === '/health')" in src else False,
     })
 
 bad = 0
